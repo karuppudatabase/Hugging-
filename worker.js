@@ -95,7 +95,8 @@ async function getNseSymbolsList() {
   const csvUrl = `https://${nseHost}/content/equities/EQUITY_L.csv`;
   const res = await fetch(csvUrl, { headers: { ...HEADERS, Referer: "https://nseindia.com" } });
   const text = await res.text();
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(/?
+/);
   const symbols = [];
   for (let i = 1; i < lines.length; i++) {
     const cols = lines[i].split(",");
@@ -198,8 +199,6 @@ async function checkGate1News(sym) {
   const matched = [];
   const seen = new Set();
   const channels = new Set();
-  const escapedSym = sym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const symRegex = new RegExp(`(?:^|[^A-Z0-9])${escapedSym}(?:$|[^A-Z0-9])`);
 
   for (const q of queries) {
     if (matched.length >= 3) break;
@@ -215,7 +214,6 @@ async function checkGate1News(sym) {
         const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/);
         const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/);
         const pubMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
-
         const titleRaw = (titleMatch ? titleMatch[1] : "").replace(/<!\[CDATA\[|\]\]>/g, "").trim();
         const linkRaw = (linkMatch ? linkMatch[1] : "").trim();
         const pubRaw = (pubMatch ? pubMatch[1] : "").trim();
@@ -236,6 +234,8 @@ async function checkGate1News(sym) {
         }
 
         const upper = headline.toUpperCase();
+        const escapedSym = sym.replace(/[.*+?^${}()|[\]\]/g, "\$&");
+        const symRegex = new RegExp(`(?:^|[^A-Z0-9])${escapedSym}(?:$|[^A-Z0-9])`);
         if (!symRegex.test(upper)) continue;
         if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
         if (!GOOD_NEWS_KEYWORDS.some(g => upper.includes(g))) continue;
@@ -452,7 +452,8 @@ function buildTelegramHtml(a, alertNum) {
       const link = it.link?.startsWith("http") ? it.link : nseLink;
       return `    🟢 [<b>${it.dayTag} | ${it.channel}</b>] <a href="${link}">${safeTitle}</a> [${it.tsIst}]`;
     })
-    .join("\n");
+    .join("
+");
 
   const diffRs = Number((a.currentPrice - a.dayHigh).toFixed(2));
   const diffPct = a.dayHigh > 0 ? Number((((a.currentPrice - a.dayHigh) / a.dayHigh) * 100).toFixed(2)) : 0;
@@ -488,7 +489,8 @@ function buildTelegramHtml(a, alertNum) {
     `    ${dmaInd} DMA State: ${dmaStatus} (50D: ₹${fmt(a.dma50)} | 200D: ₹${fmt(a.dma200)})`,
     `    🟡 14D RSI: ${a.rsi14 ?? "N/A"}`,
     `    ${w52Ind} 52W Range: ₹${a.low52w.toFixed(2)} – ₹${a.high52w.toFixed(1)} (${a.dist52w}% from 52W High)`
-  ].join("\n");
+  ].join("
+");
 }
 
 async function callTelegram(token, method, payload) {
@@ -575,7 +577,7 @@ async function runBackgroundCronScan(env) {
 }
 
 export default {
-  async fetch(request, env) {
+  fetch: async (request, env) => {
     const reqUrl = new URL(request.url);
     if (request.method === "OPTIONS") {
       return new Response(null, { headers: CORS_HEADERS });
@@ -639,7 +641,7 @@ export default {
     return new Response("Not Found", { status: 404 });
   },
 
-  async scheduled(event, env, ctx) {
+  scheduled: async (event, env, ctx) => {
     ctx.waitUntil(runBackgroundCronScan(env));
   }
 };
