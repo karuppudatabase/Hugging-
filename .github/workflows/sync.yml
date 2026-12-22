@@ -10,7 +10,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          SPACE="buy-to-get/karuppu"
+          SPACE="buy-to-get/Karuppu"
           HOST="huggingface.co"
           git push --force "https://Karuppuvadivel:${HF_TOKEN}@${HOST}/spaces/${SPACE}" HEAD:main
           
