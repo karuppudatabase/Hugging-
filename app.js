@@ -1,146 +1,331 @@
 const DEFAULT_TG_TOKEN = "__TELEGRAM_BOT_TOKEN__";
 const DEFAULT_TG_CHAT_ID = "__TELEGRAM_CHAT_ID__";
 const CF_WORKER_HOST = "hugging.karuppasamyvadivelsvbt1234.workers.dev";
-const SYM_CACHE_KEY = "nse_screener_all_symbols_v7";
-const QUOTES_CACHE_KEY = "nse_screener_quotes_cache_v2";
+const SYM_CACHE_KEY = "nse_all_symbols_cache_v1";
+const DATA_CACHE_KEY = "nse_stock_data_cache_v1";
 
-const logList = [];
-function appLog(msg, level = "INFO") {
-  const time = new Date().toLocaleTimeString("en-IN", { hour12: false });
-  const entry = `${time} [${level}] ${msg}`;
-  logList.unshift(entry);
-  if (logList.length > 150) logList.pop();
-
-  const countEl = document.getElementById("logCount");
-  const outEl = document.getElementById("logOutput");
-  if (countEl) countEl.textContent = logList.length;
-  if (outEl) outEl.textContent = logList.join("\n");
-
-  if (level === "ERROR" || level === "TYPE_ERROR") console.error(entry);
-  else console.log(entry);
-}
-
-window.addEventListener("error", event => {
-  const errType = event.error?.name || "RuntimeError";
-  const loc = event.filename ? ` (${event.filename.split("/").pop()}:${event.lineno}:${event.colno})` : "";
-  appLog(`${errType}: ${event.message}${loc}`, "TYPE_ERROR");
-});
-
-window.addEventListener("unhandledrejection", event => {
-  const reason = event.reason;
-  appLog(`${reason?.name || "PromiseRejection"}: ${reason?.message || String(reason)}`, "TYPE_ERROR");
-});
-
-let allSymbols = ["WENDT", "RELIANCE", "TCS", "HDFCBANK", "INFY", "SBIN", "TATASTEEL"];
-let stockMap = {};
+let allSymbols = [];
+let stockData = {};
 try {
-  const saved = JSON.parse(localStorage.getItem(QUOTES_CACHE_KEY) || "null");
-  if (saved && typeof saved === "object") stockMap = saved;
+  const saved = JSON.parse(localStorage.getItem(DATA_CACHE_KEY) || "null");
+  if (saved && typeof saved === "object") stockData = saved;
 } catch (e) {}
 
-let batchCursor = 0;
-let isScanning = false;
-let isGateScanning = false;
-
-let minPrice = 0;
-let maxPrice = Infinity;
+let minRange = null;
+let maxRange = null;
 let dirFilter = "all";
 let sortCol = "pct";
 let sortAsc = false;
+let isFetching = false;
+let isAlertPolling = false;
+let newsOpen = false;
+let logsOpen = false;
+let scanCursor = 0;
 
-const loadedCountEl = document.getElementById("loadedCount");
-const totalAvailableCountEl = document.getElementById("totalAvailableCount");
-const moverBannerEl = document.getElementById("moverBanner");
-const searchInput = document.getElementById("searchInput");
-const minPriceInput = document.getElementById("minPriceInput");
-const maxPriceInput = document.getElementById("maxPriceInput");
-const screenerBody = document.getElementById("screenerBody");
-const matchingCountEl = document.getElementById("matchingCount");
-const countAllEl = document.getElementById("countAll");
-const countHighEl = document.getElementById("countHigh");
-const countLowEl = document.getElementById("countLow");
+const MIN_REFRESH_SEC = 60;
+const AUTO_REFRESH_SEC = Math.max(MIN_REFRESH_SEC, 60);
+const RANGE_BTNS = ["rng-all", "rng-0-100", "rng-100-500", "rng-500-1000", "rng-1000-plus"];
+const logBuffer = [];
 
 function getApiBase() {
   return window.location.hostname.endsWith("workers.dev") ? "" : "https://" + CF_WORKER_HOST;
 }
 
-function getCreds() {
-  return {
-    token: DEFAULT_TG_TOKEN.startsWith("__") ? "" : DEFAULT_TG_TOKEN.trim(),
-    chatId: DEFAULT_TG_CHAT_ID.startsWith("__") ? "" : DEFAULT_TG_CHAT_ID.trim()
-  };
+function appLog(msg, level = "INFO") {
+  const t = new Date().toLocaleTimeString("en-IN", { hour12: false });
+  logBuffer.unshift(`${t} [${level}] ${msg}`);
+  if (logBuffer.length > 150) logBuffer.pop();
+  const cEl = document.getElementById("logCount");
+  const oEl = document.getElementById("logsContent");
+  if (cEl) cEl.textContent = logBuffer.length;
+  if (oEl) oEl.textContent = logBuffer.join("\n");
 }
 
-async function safeFetchJson(url, options) {
-  const res = await fetch(url, options);
-  const rawText = await res.text();
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${rawText.slice(0, 120)}`);
+window.addEventListener("error", ev => {
+  appLog(`${ev.error?.name || "RuntimeError"}: ${ev.message} (${ev.lineno || 0})`, "TYPE_ERROR");
+});
+window.addEventListener("unhandledrejection", ev => {
+  appLog(`${ev.reason?.name || "PromiseRejection"}: ${ev.reason?.message || String(ev.reason)}`, "TYPE_ERROR");
+});
+
+async function init() {
+  appLog("Initializing NSE All Stocks Screener...");
+  renderTable();
+  updateStatus();
+
   try {
-    return JSON.parse(rawText);
+    const cached = JSON.parse(localStorage.getItem(SYM_CACHE_KEY) || "null");
+    if (cached && Array.isArray(cached.symbols) && cached.symbols.length > 500 && Date.now() - cached.time < 86400000) {
+      allSymbols = cached.symbols;
+    }
+  } catch (e) {}
+
+  if (allSymbols.length === 0) {
+    try {
+      const res = await fetch(`${getApiBase()}/api/symbols`);
+      const payload = await res.json();
+      allSymbols = Array.isArray(payload) ? payload : (payload?.symbols || []);
+      if (allSymbols.length > 500) {
+        localStorage.setItem(SYM_CACHE_KEY, JSON.stringify({ time: Date.now(), symbols: allSymbols }));
+      }
+      appLog(`Loaded ${allSymbols.length} NSE EQ symbols`);
+    } catch (err) {
+      appLog(`Symbol fetch failed: ${err.message}`, "ERROR");
+    }
+  }
+
+  updateStatus();
+  await loadAllStocks(false);
+  setInterval(() => loadAllStocks(false), AUTO_REFRESH_SEC * 1000);
+
+  pollAlertsBatch();
+  setInterval(pollAlertsBatch, 60000);
+}
+
+function updateStatus() {
+  const valid = Object.values(stockData).filter(r => r && typeof r.price === "number" && r.price > 0).length;
+  const total = allSymbols.length || valid;
+  document.getElementById("statusText").innerHTML =
+    `Loaded <span>${valid}</span> of <span>${total}</span> NSE stocks (All Prices) • Auto-refresh every ${AUTO_REFRESH_SEC}s`;
+}
+
+async function loadAllStocks(forceFull = false) {
+  if (isFetching || allSymbols.length === 0) return;
+  isFetching = true;
+
+  try {
+    // Scan 500 stocks per 60s cycle (or all symbols if Refresh clicked)
+    const sliceSize = forceFull ? allSymbols.length : 500;
+    const targetSyms = [];
+    for (let i = 0; i < sliceSize; i++) {
+      targetSyms.push(allSymbols[scanCursor % allSymbols.length]);
+      scanCursor++;
+    }
+
+    await fetchInParallelBatches(targetSyms, 50, 3);
+    try {
+      localStorage.setItem(DATA_CACHE_KEY, JSON.stringify(stockData));
+    } catch (e) {}
+  } finally {
+    isFetching = false;
+  }
+}
+
+async function fetchInParallelBatches(symbols, batchSize, concurrency) {
+  const batches = [];
+  for (let i = 0; i < symbols.length; i += batchSize) {
+    batches.push(symbols.slice(i, i + batchSize));
+  }
+
+  let index = 0;
+  async function worker() {
+    while (index < batches.length) {
+      const batch = batches[index++];
+      try {
+        const res = await fetch(`${getApiBase()}/api/quotes?syms=${encodeURIComponent(batch.join(","))}`);
+        const payload = await res.json();
+        const rows = Array.isArray(payload) ? payload : (payload?.quotes || []);
+        rows.forEach(r => {
+          if (!r || !r.symbol) return;
+          stockData[r.symbol] = {
+            symbol: r.symbol,
+            price: Number(r.price),
+            change: Number(r.diff),
+            pct: Number(r.pct),
+            day_high: Number(r.high),
+            day_low: Number(r.low),
+            from_high: Number(r.highCurr),
+            from_low: Number(r.currLow)
+          };
+        });
+        updateStatus();
+        renderTable();
+      } catch (e) {
+        appLog(`Batch fetch failed: ${e.message}`, "ERROR");
+      }
+    }
+  }
+
+  const workers = Array.from({ length: concurrency }, () => worker());
+  await Promise.all(workers);
+}
+
+function setRange(min, max, btnId) {
+  minRange = min;
+  maxRange = max;
+  document.getElementById("minPrice").value = min !== null ? min : "";
+  document.getElementById("maxPrice").value = max !== null ? max : "";
+  RANGE_BTNS.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle("active", id === btnId);
+  });
+  renderTable();
+}
+
+function applyCustomRange() {
+  const minVal = parseFloat(document.getElementById("minPrice").value);
+  const maxVal = parseFloat(document.getElementById("maxPrice").value);
+  minRange = isNaN(minVal) ? null : minVal;
+  maxRange = isNaN(maxVal) ? null : maxVal;
+  RANGE_BTNS.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.remove("active");
+  });
+  renderTable();
+}
+
+function setDir(dir) {
+  dirFilter = dir;
+  ["all", "high", "low"].forEach(d => {
+    document.getElementById("dir-" + d).classList.toggle("active", d === dir);
+  });
+  sortCol = "pct";
+  sortAsc = dir === "low";
+  renderTable();
+}
+
+function sortBy(col) {
+  if (sortCol === col) {
+    sortAsc = !sortAsc;
+  } else {
+    sortCol = col;
+    sortAsc = col === "symbol";
+  }
+  renderTable();
+}
+
+function getFilteredRows() {
+  const q = document.getElementById("searchInput").value.trim().toUpperCase();
+  const base = Object.values(stockData).filter(r => {
+    if (!r || typeof r.price !== "number" || r.price <= 0) return false;
+    if (q && !r.symbol.includes(q)) return false;
+    if (minRange !== null && r.price < minRange) return false;
+    if (maxRange !== null && r.price > maxRange) return false;
+    return true;
+  });
+
+  document.getElementById("cnt-all").textContent = base.length;
+  document.getElementById("cnt-high").textContent = base.filter(r => r.pct > 0).length;
+  document.getElementById("cnt-low").textContent = base.filter(r => r.pct < 0).length;
+
+  return base
+    .filter(r => {
+      if (dirFilter === "high" && r.pct <= 0) return false;
+      if (dirFilter === "low" && r.pct >= 0) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      const valA = a[sortCol];
+      const valB = b[sortCol];
+      if (typeof valA === "string") return sortAsc ? valA.localeCompare(valB) : valB.localeCompare(valA);
+      return sortAsc ? valA - valB : valB - valA;
+    });
+}
+
+function renderTable() {
+  const rows = getFilteredRows();
+  document.getElementById("matchInfo").textContent = `Showing ${rows.length} matching stocks`;
+
+  const tbody = document.getElementById("stockBody");
+  tbody.innerHTML = rows
+    .map(r => {
+      const cls = r.pct >= 0 ? "pos" : "neg";
+      const sign = r.pct >= 0 ? "+" : "";
+      return `
+        <tr>
+          <td class="sym">${r.symbol}</td>
+          <td class="price">₹${r.price.toFixed(2)}</td>
+          <td class="${cls}">${sign}${r.pct.toFixed(2)}% (${sign}₹${r.change.toFixed(2)})</td>
+          <td>-₹${r.from_high.toFixed(2)}<span class="sub-val">H: ₹${r.day_high.toFixed(2)}</span></td>
+          <td class="pos">+₹${r.from_low.toFixed(2)}<span class="sub-val">L: ₹${r.day_low.toFixed(2)}</span></td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function exportExcel() {
+  const rows = getFilteredRows().map(r => ({
+    Symbol: r.symbol,
+    "Live Price (INR)": r.price,
+    "Change (%)": r.pct,
+    "Value Diff": r.change,
+    "Day High": r.day_high,
+    "Day Low": r.day_low
+  }));
+
+  if (rows.length === 0) {
+    alert("No stocks to export.");
+    return;
+  }
+
+  const ws = XLSX.utils.json_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "NSE Live Screener");
+  XLSX.writeFile(wb, "NSE_Live_Screener.xlsx");
+}
+
+function toggleNewsPanel() {
+  newsOpen = !newsOpen;
+  const panel = document.getElementById("newsPanel");
+  const btn = document.getElementById("newsToggleBtn");
+  panel.style.display = newsOpen ? "block" : "none";
+  btn.textContent = newsOpen ? "✕ Close News" : "📰 Open News";
+  btn.classList.toggle("active", newsOpen);
+  if (newsOpen) loadNewsPanel();
+}
+
+function toggleLogsPanel() {
+  logsOpen = !logsOpen;
+  document.getElementById("logsPanel").style.display = logsOpen ? "block" : "none";
+  document.getElementById("logsToggleBtn").classList.toggle("active", logsOpen);
+}
+
+function clearLogs() {
+  logBuffer.length = 0;
+  document.getElementById("logCount").textContent = "0";
+  document.getElementById("logsContent").textContent = "Logs cleared.";
+}
+
+async function loadNewsPanel() {
+  const box = document.getElementById("newsContent");
+  const sym = document.getElementById("searchInput").value.trim().toUpperCase();
+  box.innerHTML = "Loading latest NSE filings & news...";
+  try {
+    const gHost = ["news", "google", "com"].join(".");
+        const query = sym ? `${sym} NSE OR BSE stock India when:1d` : "NSE stock market India when:1d";
+    const rssUrl = `https://${gHost}/rss/search?q=${encodeURIComponent(query)}&hl=en-IN&gl=IN&ceid=IN:en`;
+    const res = await fetch(`${getApiBase()}/api/proxy?url=${encodeURIComponent(rssUrl)}`);
+    const xml = await res.text();
+    const doc = new DOMParser().parseFromString(xml, "text/xml");
+    const items = Array.from(doc.querySelectorAll("item")).slice(0, 15);
+    if (items.length > 0) {
+      box.innerHTML = items
+        .map(it => {
+          const title = it.querySelector("title")?.textContent || "";
+          const link = it.querySelector("link")?.textContent || "#";
+          return `<div class="news-row"><a href="${link}" target="_blank" rel="noopener noreferrer">${title}</a></div>`;
+        })
+        .join("");
+    } else {
+      box.innerHTML = "No new headlines or NSE announcements in the last 24 hours.";
+    }
   } catch (e) {
-    throw new TypeError(`Invalid JSON: ${rawText.slice(0, 120)}`);
+    box.innerHTML = "Failed to load news: " + e.message;
   }
 }
 
 async function tgApi(method, payload = {}) {
-  const { token } = getCreds();
+  const token = DEFAULT_TG_TOKEN.startsWith("__") ? "" : DEFAULT_TG_TOKEN.trim();
   if (!token) return null;
   const host = ["api", "telegram", "org"].join(".");
-  try {
-    const data = await safeFetchJson(`https://${host}/bot${token}/${method}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    });
-    return data.ok ? data.result : null;
-  } catch (err) {
-    appLog(`Telegram ${method} error: ${err.message}`, "ERROR");
-    return null;
-  }
-}
-
-function getIstDateStr() {
-  const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
-  return nowIst.toISOString().slice(0, 10);
-}
-
-async function getAlertedFromTelegram() {
-  const { chatId } = getCreds();
-  if (!chatId) return { symbols: [], pinnedId: null };
-  const todayStr = getIstDateStr();
-  const chatInfo = await tgApi("getChat", { chat_id: chatId });
-  const pinned = chatInfo?.pinned_message || {};
-  const text = pinned.text || "";
-  const pinnedId = text.includes("ALERTED_") ? pinned.message_id : null;
-  const symbols = [];
-
-  if (text.includes(`ALERTED_${todayStr}:`)) {
-    const raw = text.split(`ALERTED_${todayStr}:`)[1].trim();
-    if (raw && raw !== "None") {
-      raw.split(",").forEach(s => {
-        const clean = s.trim().toUpperCase();
-        if (clean && !symbols.includes(clean)) symbols.push(clean);
-      });
-    }
-  }
-  return { symbols, pinnedId };
-}
-
-async function syncAlertedToTelegram(symbolsList, pinnedId) {
-  const { chatId } = getCreds();
-  if (!chatId) return;
-  const todayStr = getIstDateStr();
-  const unique = [...new Set(symbolsList)];
-  const trackerText = `📋 ALERTED_${todayStr}: ${unique.length ? unique.join(", ") : "None"}`.slice(0, 4096);
-
-  if (pinnedId) {
-    await tgApi("editMessageText", { chat_id: chatId, message_id: pinnedId, text: trackerText });
-  } else {
-    const sent = await tgApi("sendMessage", { chat_id: chatId, text: trackerText, disable_notification: true });
-    if (sent?.message_id) {
-      await tgApi("pinChatMessage", { chat_id: chatId, message_id: sent.message_id, disable_notification: true });
-    }
-  }
+  const res = await fetch(`https://${host}/bot${token}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json();
+  return data.ok ? data.result : null;
 }
 
 function formatTelegram3GateMessage(a, alertNum) {
@@ -161,34 +346,13 @@ function formatTelegram3GateMessage(a, alertNum) {
   const diffRs = Number((a.currentPrice - a.dayHigh).toFixed(2));
   const diffPct = a.dayHigh > 0 ? Number((((a.currentPrice - a.dayHigh) / a.dayHigh) * 100).toFixed(2)) : 0;
   const dhdInd = Math.abs(diffPct) <= 1.5 ? "🟢" : Math.abs(diffPct) <= 4.0 ? "🟡" : "🔴";
-
   const vwapDiff = a.vwap > 0 ? Number((((a.currentPrice - a.vwap) / a.vwap) * 100).toFixed(2)) : 0;
   const vwapState = a.currentPrice >= a.vwap ? "Above VWAP" : "Below VWAP";
   const vwapInd = a.currentPrice > a.vwap ? "🟢" : a.currentPrice === a.vwap ? "🟡" : "🔴";
-
   const volInd = a.buyPct >= 60 ? "🟢" : a.buyPct >= 45 ? "🟡" : "🔴";
   const rvolInd = a.rvol >= 1.5 ? "🟢" : a.rvol >= 0.8 ? "🟡" : "🔴";
-
-  let dmaStatus = "Below 50/200 DMA";
-  let dmaInd = "🔴";
-  if (a.currentPrice > a.dma50 && a.currentPrice > a.dma200) {
-    dmaStatus = "Above 50 & 200 DMA";
-    dmaInd = "🟢";
-  } else if (a.currentPrice > a.dma50 || a.currentPrice > a.dma200) {
-    dmaStatus = a.currentPrice > a.dma50 ? "Above 50 DMA" : "Above 200 DMA";
-    dmaInd = "🟡";
-  }
-
-  let rsiLine = "    🟡 14D RSI: N/A";
-  if (a.rsi14 !== null) {
-    let rsiTag = "Neutral/Momentum";
-    let rsiInd = "🟡";
-    if (a.rsi14 >= 50 && a.rsi14 <= 70) { rsiTag = "Bullish Momentum"; rsiInd = "🟢"; }
-    else if (a.rsi14 < 35) { rsiTag = "Oversold"; rsiInd = "🟡"; }
-    else if (a.rsi14 > 70) { rsiTag = "Overbought"; rsiInd = "🔴"; }
-    rsiLine = `    ${rsiInd} 14D RSI: ${a.rsi14} (${rsiTag})`;
-  }
-
+  const dmaStatus = a.currentPrice > a.dma50 && a.currentPrice > a.dma200 ? "Above 50 & 200 DMA" : "Below 50/200 DMA";
+  const dmaInd = dmaStatus.startsWith("Above") ? "🟢" : "🔴";
   const w52Ind = Math.abs(a.dist52w) <= 15 ? "🟢" : Math.abs(a.dist52w) <= 40 ? "🟡" : "🔴";
 
   return [
@@ -211,328 +375,79 @@ function formatTelegram3GateMessage(a, alertNum) {
     `    ${volInd} Volume Flow: ${a.buyPct}% Buy / ${a.sellPct}% Sell (Turnover: ₹${a.turnoverCr} Cr)`,
     `    ${rvolInd} Relative Vol: ${a.rvol}x vs Prior Avg`,
     `    ${dmaInd} DMA State: ${dmaStatus} (50D: ₹${fmt(a.dma50)} | 200D: ₹${fmt(a.dma200)})`,
-    rsiLine,
+    `    🟡 14D RSI: ${a.rsi14 ?? "N/A"}`,
     `    ${w52Ind} 52W Range: ₹${a.low52w.toFixed(2)} – ₹${a.high52w.toFixed(1)} (${a.dist52w}% from 52W High)`
   ].join("\n");
 }
 
-async function run3GateScannerOnCandidates(candidateSyms) {
-  if (isGateScanning || !candidateSyms.length) return;
-  isGateScanning = true;
+async function pollAlertsBatch() {
+  if (isAlertPolling) return;
+  isAlertPolling = true;
+  const bar = document.getElementById("alertFeedBar");
 
   try {
-    const { chatId } = getCreds();
-    if (!chatId) return;
+    const chatId = DEFAULT_TG_CHAT_ID.startsWith("__") ? "" : DEFAULT_TG_CHAT_ID.trim();
+    const candidates = Object.values(stockData)
+      .filter(r => Math.abs(r.pct) >= 0.5)
+      .slice(0, 12)
+      .map(r => r.symbol);
 
-    const { symbols: alertedList, pinnedId } = await getAlertedFromTelegram();
-    const pending = candidateSyms.filter(s => !alertedList.includes(s)).slice(0, 15);
+    if (!candidates.length) return;
 
-    for (const sym of pending) {
-      try {
-      try {
-        const analysis = await safeFetchJson(`${getApiBase()}/api/analyze-3gate?sym=${encodeURIComponent(sym)}`);
-        if (analysis?.passed) {
-          alertedList.push(sym);
-          await syncAlertedToTelegram(alertedList, pinnedId);
-          const msg = formatTelegram3GateMessage(analysis, alertedList.length);
-          const sent = await tgApi("sendMessage", {
-            chat_id: chatId,
-            text: msg.slice(0, 4096),
-            parse_mode: "HTML",
-            disable_web_page_preview: true
-          });
-          if (sent) appLog(`🚀 Sent 3-Gate Telegram Alert #${alertedList.length} for ${sym}!`);
+    const todayStr = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+    let alerted = [];
+    let pinnedId = null;
+
+    if (chatId) {
+      const chatInfo = await tgApi("getChat", { chat_id: chatId });
+      const pinned = chatInfo?.pinned_message || {};
+      const txt = pinned.text || "";
+      if (txt.includes("ALERTED_")) pinnedId = pinned.message_id;
+      if (txt.includes(`ALERTED_${todayStr}:`)) {
+        const raw = txt.split(`ALERTED_${todayStr}:`)[1].trim();
+        if (raw && raw !== "None") {
+          alerted = raw.split(",").map(s => s.trim().toUpperCase()).filter(Boolean);
         }
-      } catch (err) {
-        appLog(`3-Gate check error (${sym}): ${err.message}`, "ERROR");
       }
     }
-  } finally {
-    isGateScanning = false;
-  }
-}
 
-async function loadAllNseSymbols() {
-  if (totalAvailableCountEl) totalAvailableCountEl.textContent = allSymbols.length;
-  try {
-    const cached = JSON.parse(localStorage.getItem(SYM_CACHE_KEY) || "null");
-    if (
-      cached &&
-      Array.isArray(cached.symbols) &&
-      cached.symbols.length > 500 &&
-      Date.now() - cached.time < 86400000
-    ) {
-      allSymbols = cached.symbols;
-      if (totalAvailableCountEl) totalAvailableCountEl.textContent = allSymbols.length;
-      appLog(`Loaded ${allSymbols.length} NSE EQ symbols from cache`);
-      return;
-    }
-  } catch (err) {}
-
-  try {
-    const data = await safeFetchJson(`${getApiBase()}/api/symbols`);
-    const list = Array.isArray(data) ? data : (data?.symbols || []);
-    if (list.length > 500) {
-      allSymbols = list;
-      localStorage.setItem(SYM_CACHE_KEY, JSON.stringify({ time: Date.now(), symbols: allSymbols }));
-      if (totalAvailableCountEl) totalAvailableCountEl.textContent = allSymbols.length;
-      appLog(`Fetched ${allSymbols.length} NSE EQ symbols from worker`);
-    }
-  } catch (err) {
-    appLog(`loadAllNseSymbols failed: ${err.message}`, "ERROR");
-  }
-}
-
-function renderTable() {
-  const query = (searchInput?.value || "").trim().toUpperCase();
-  const priceFiltered = Object.values(stockMap).filter(s => {
-    if (!s || typeof s.price !== "number") return false;
-    if (query && !String(s.symbol || "").includes(query)) return false;
-    if (s.price < minPrice || s.price > maxPrice) return false;
-    return true;
-  });
-
-  const highList = priceFiltered.filter(s => s.pct > 0);
-  const lowList = priceFiltered.filter(s => s.pct < 0);
-
-  if (countAllEl) countAllEl.textContent = priceFiltered.length;
-  if (countHighEl) countHighEl.textContent = highList.length;
-  if (countLowEl) countLowEl.textContent = lowList.length;
-
-  let finalRows = priceFiltered;
-  if (dirFilter === "high") finalRows = highList;
-  if (dirFilter === "low") finalRows = lowList;
-
-  finalRows.sort((a, b) => {
-    const valA = a[sortCol];
-    const valB = b[sortCol];
-    if (typeof valA === "string") return sortAsc ? valA.localeCompare(valB) : valB.localeCompare(valA);
-    return sortAsc ? Number(valA || 0) - Number(valB || 0) : Number(valB || 0) - Number(valA || 0);
-  });
-
-  if (matchingCountEl) matchingCountEl.textContent = finalRows.length;
-  if (loadedCountEl) loadedCountEl.textContent = Object.keys(stockMap).length;
-
-  if (!finalRows.length) {
-    screenerBody.innerHTML = `<tr><td colspan="5" class="empty-row">Loading all NSE stocks...</td></tr>`;
-    return;
-  }
-
-  screenerBody.innerHTML = finalRows
-    .map(s => {
-      const cls = s.pct > 0 ? "pos" : s.pct < 0 ? "neg" : "";
-      const sign = s.pct > 0 ? "+" : "";
-      return `
-        <tr>
-          <td><strong>${s.symbol}</strong></td>
-          <td>₹${Number(s.price).toFixed(2)}</td>
-          <td class="${cls}">${sign}${Number(s.pct).toFixed(2)}% (${sign}₹${Number(s.diff).toFixed(2)})</td>
-          <td>₹${Number(s.highCurr).toFixed(2)}</td>
-          <td>₹${Number(s.currLow).toFixed(2)}</td>
-        </tr>
-      `;
-    })
-    .join("");
-}
-
-async function scanNextBatch(batchSize = 500) {
-  if (isScanning) return;
-  isScanning = true;
-
-  try {
-    const total = allSymbols.length;
-    const startNum = (batchCursor % total) + 1;
-    const endNum = Math.min(startNum + batchSize - 1, total);
-
-    const batch = [];
-    for (let i = 0; i < batchSize; i++) {
-      batch.push(allSymbols[batchCursor % total]);
-      batchCursor++;
-    }
-
-    const chunks = [];
-    for (let i = 0; i < batch.length; i += 50) {
-      chunks.push(batch.slice(i, i + 50));
-    }
-
-    let completed = 0;
-    for (let c = 0; c < chunks.length; c += 2) {
-      const pair = chunks.slice(c, c + 2);
-      const curEnd = Math.min(startNum + completed + pair.flat().length - 1, endNum);
-      moverBannerEl.textContent = `⚡ Scanning NSE stocks ${startNum}–${curEnd} (${completed}/${batch.length} done)...`;
-
-      await Promise.all(
-        pair.map(async chunk => {
-          try {
-            const payload = await safeFetchJson(
-              `${getApiBase()}/api/quotes?syms=${encodeURIComponent(chunk.join(","))}`
-            );
-            const items = Array.isArray(payload) ? payload : (payload?.quotes || []);
-            items.forEach(item => {
-              if (item && item.symbol) stockMap[item.symbol] = item;
-            });
-          } catch (err) {
-            appLog(`Chunk error: ${err.message}`, "ERROR");
+    const triggered = [];
+    for (const sym of candidates) {
+      if (alerted.includes(sym)) continue;
+      const res = await fetch(`${getApiBase()}/api/analyze-3gate?sym=${encodeURIComponent(sym)}`);
+      const analysis = await res.json();
+      if (analysis?.passed && chatId) {
+        alerted.push(sym);
+        triggered.push(`${sym} (${analysis.pctToday >= 0 ? "+" : ""}${analysis.pctToday}% @ ₹${analysis.currentPrice})`);
+        const tracker = `📋 ALERTED_${todayStr}: ${alerted.join(", ")}`.slice(0, 4096);
+        if (pinnedId) {
+          await tgApi("editMessageText", { chat_id: chatId, message_id: pinnedId, text: tracker });
+        } else {
+          const s = await tgApi("sendMessage", { chat_id: chatId, text: tracker, disable_notification: true });
+          if (s?.message_id) {
+            await tgApi("pinChatMessage", { chat_id: chatId, message_id: s.message_id, disable_notification: true });
           }
-          completed += chunk.length;
-        })
-      );
-
-      renderTable();
-    }
-
-    try {
-      localStorage.setItem(QUOTES_CACHE_KEY, JSON.stringify(stockMap));
-    } catch (e) {}
-
-    const allLoaded = Object.values(stockMap);
-    moverBannerEl.textContent = `✅ Active: ${allLoaded.length} / ${total} NSE stocks loaded • 3-Gate Telegram Scanner Running`;
-
-    const batchMovers = batch.filter(s => stockMap[s] && Math.abs(stockMap[s].pct) >= 0.5);
-    await run3GateScannerOnCandidates(batchMovers);
-  } finally {
-    isScanning = false;
-  }
-}
-
-document.getElementById("toggleLogsBtn").onclick = () => document.getElementById("logPanel")?.classList.toggle("hidden");
-document.getElementById("clearLogsBtn").onclick = () => {
-  logList.length = 0;
-  document.getElementById("logCount").textContent = "0";
-  document.getElementById("logOutput").textContent = "Logs cleared.";
-};
-
-let searchTimer = null;
-searchInput.oninput = () => {
-  renderTable();
-  clearTimeout(searchTimer);
-  const q = searchInput.value.trim().toUpperCase();
-  if (q.length >= 2) {
-    searchTimer = setTimeout(async () => {
-      const matches = allSymbols.filter(s => s.includes(q) && !stockMap[s]).slice(0, 20);
-      if (matches.length > 0) {
-        try {
-          const payload = await safeFetchJson(`${getApiBase()}/api/quotes?syms=${encodeURIComponent(matches.join(","))}`);
-          const items = Array.isArray(payload) ? payload : (payload?.quotes || []);
-          items.forEach(item => { if (item && item.symbol) stockMap[item.symbol] = item; });
-          renderTable();
-        } catch (err) {}
+        }
+        await tgApi("sendMessage", {
+          chat_id: chatId,
+          text: formatTelegram3GateMessage(analysis, alerted.length).slice(0, 4096),
+          parse_mode: "HTML",
+          disable_web_page_preview: true
+        });
+        appLog(`Sent 3-Gate Telegram Alert #${alerted.length} for ${sym}`);
       }
-    }, 350);
-  }
-};
+    }
 
-document.querySelectorAll(".pill").forEach(btn => {
-  btn.onclick = () => {
-    document.querySelectorAll(".pill").forEach(b => b.classList.remove("active"));
-    btn.classList.add("active");
-    minPrice = Number(btn.dataset.min);
-    maxPrice = Number(btn.dataset.max);
-    minPriceInput.value = "";
-    maxPriceInput.value = "";
-    renderTable();
-  };
-});
-
-function applyCustomRange() {
-  if (minPriceInput.value !== "" || maxPriceInput.value !== "") {
-    document.querySelectorAll(".pill").forEach(b => b.classList.remove("active"));
-    minPrice = minPriceInput.value !== "" ? Number(minPriceInput.value) : 0;
-    maxPrice = maxPriceInput.value !== "" ? Number(maxPriceInput.value) : Infinity;
-    renderTable();
+    if (bar) {
+      bar.textContent = triggered.length > 0
+        ? `🚨 Triggered: ${triggered.join(", ")}`
+        : `Scanned ${candidates.length} movers • No new 3-Gate (60%–90% ATH Low + News) alerts in this batch`;
+    }
+  } catch (e) {
+    appLog(`Alert poll error: ${e.message}`, "ERROR");
+  } finally {
+    isAlertPolling = false;
   }
 }
-minPriceInput.oninput = applyCustomRange;
-maxPriceInput.oninput = applyCustomRange;
 
-document.querySelectorAll(".dir-btn").forEach(btn => {
-  btn.onclick = () => {
-    document.querySelectorAll(".dir-btn").forEach(b => b.classList.remove("active"));
-    btn.classList.add("active");
-    dirFilter = btn.dataset.dir;
-    sortCol = "pct";
-    sortAsc = dirFilter === "low";
-    renderTable();
-  };
-});
-
-document.querySelectorAll("th[data-sort]").forEach(th => {
-  th.onclick = () => {
-    const col = th.dataset.sort === "diff" ? "pct" : th.dataset.sort;
-    if (sortCol === col) {
-      sortAsc = !sortAsc;
-    } else {
-      sortCol = col;
-      sortAsc = col === "symbol";
-    }
-    renderTable();
-  };
-});
-
-document.getElementById("exportBtn").onclick = () => {
-  if (typeof XLSX === "undefined") {
-    appLog("TypeError: XLSX library not loaded", "TYPE_ERROR");
-    return;
-  }
-  const rows = Object.values(stockMap).map(s => ({
-    Symbol: s.symbol,
-    "Live Price (INR)": Number(s.price.toFixed(2)),
-    "Change (%)": Number(s.pct.toFixed(2)),
-    "Value Diff": Number(s.diff.toFixed(2)),
-    "High - Curr": Number(s.highCurr.toFixed(2)),
-    "Curr - Low": Number(s.currLow.toFixed(2))
-  }));
-  const ws = XLSX.utils.json_to_sheet(rows);
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, "NSE All Stocks");
-  XLSX.writeFile(wb, "NSE_All_Stocks_Screener.xlsx");
-};
-
-document.getElementById("scanGateBtn").onclick = async () => {
-  moverBannerEl.textContent = "🚀 Running 3-Gate Deep Scan (60%-90% ATH Low + 0%-20% Recovery + News)...";
-  const q = searchInput.value.trim().toUpperCase();
-  const targets = q && allSymbols.includes(q)
-    ? [q]
-    : Object.keys(stockMap).slice(0, 25);
-  await run3GateScannerOnCandidates(targets);
-  moverBannerEl.textContent = `✅ 3-Gate Deep Scan finished (${Object.keys(stockMap).length} / ${allSymbols.length} stocks loaded)`;
-};
-
-document.getElementById("openNewsBtn").onclick = async () => {
-  const modal = document.getElementById("newsModal");
-  const newsList = document.getElementById("newsList");
-  modal.classList.remove("hidden");
-  newsList.innerHTML = "Loading latest NSE market headlines...";
-  try {
-    const gHost = ["news", "google", "com"].join(".");
-        const rssUrl = `https://${gHost}/rss/search?q=${encodeURIComponent("NSE stock market India when:1d")}&hl=en-IN&gl=IN&ceid=IN:en`;
-    const res = await fetch(`${getApiBase()}/api/proxy?url=${encodeURIComponent(rssUrl)}`);
-    const xmlText = await res.text();
-    const doc = new DOMParser().parseFromString(xmlText, "text/xml");
-    const items = Array.from(doc.querySelectorAll("item")).slice(0, 15);
-    newsList.innerHTML = items.length
-      ? items
-          .map(it => {
-            const title = it.querySelector("title")?.textContent || "";
-            const link = it.querySelector("link")?.textContent || "#";
-            const pub = it.querySelector("pubDate")?.textContent || "";
-            return `<div class="news-item"><a href="${link}" target="_blank" rel="noopener">${title}</a><div style="color:#64748b;font-size:0.75rem;margin-top:2px;">${pub}</div></div>`;
-          })
-          .join("")
-      : "No recent headlines found.";
-  } catch (e) {
-    newsList.innerHTML = "Could not load news feed right now.";
-  }
-};
-
-document.getElementById("closeNewsBtn").onclick = () => {
-  document.getElementById("newsModal").classList.add("hidden");
-};
-
-(async () => {
-  appLog(`App booted on ${window.location.hostname || "local"}`);
-  renderTable();
-  await loadAllNseSymbols();
-  await scanNextBatch(500);
-  setInterval(() => scanNextBatch(500), 60000);
-})();
+init();
