@@ -13,13 +13,13 @@
       <div class="header-block">
         <h1>NSE All Stocks Live Screener</h1>
         <p class="subtitle">
-          Loaded <strong id="loadedCount">0</strong> NSE stocks (₹100–₹1,000) • Auto-refresh every 60s
+          Loaded <strong id="loadedCount">0</strong> of <strong id="totalAvailableCount">0</strong> NSE stocks (All Prices) • Auto-refresh every 60s
         </p>
       </div>
 
-      <!-- Yellow Mover Status Banner -->
+      <!-- Live Batch Progress & Mover Banner -->
       <div id="moverBanner" class="mover-banner">
-        Scanning NSE batches for 5%–7% movers...
+        Initializing NSE stock list...
       </div>
 
       <!-- Search & Action Buttons -->
@@ -27,9 +27,9 @@
         <input
           type="text"
           id="searchInput"
-          placeholder="Search symbol (e.g. TATA, BANK)..."
+          placeholder="Search any NSE symbol (e.g. RELIANCE, TATA, MRF)..."
         />
-        <button id="refreshBtn" class="btn btn-blue">Refresh</button>
+        <button id="refreshBtn" class="btn btn-blue">Next 30 Stocks</button>
         <button id="exportBtn" class="btn btn-purple">Export Excel</button>
       </div>
 
@@ -41,11 +41,11 @@
       <!-- Price Range Filter Box -->
       <div class="price-filter-box">
         <span class="filter-label">Price Range (₹):</span>
-        <button class="pill active" data-min="100" data-max="1000">All Prices</button>
-        <button class="pill" data-min="100" data-max="200">₹100 – ₹200</button>
-        <button class="pill" data-min="200" data-max="300">₹200 – ₹300</button>
-        <button class="pill" data-min="300" data-max="400">₹300 – ₹400</button>
-        <button class="pill" data-min="400" data-max="500">₹400 – ₹500</button>
+        <button class="pill active" data-min="0" data-max="9999999">All Prices</button>
+        <button class="pill" data-min="0" data-max="100">Under ₹100</button>
+        <button class="pill" data-min="100" data-max="500">₹100 – ₹500</button>
+        <button class="pill" data-min="500" data-max="1000">₹500 – ₹1,000</button>
+        <button class="pill" data-min="1000" data-max="9999999">₹1,000+</button>
         <input type="number" id="minPriceInput" class="num-input" placeholder="Min ₹" />
         <input type="number" id="maxPriceInput" class="num-input" placeholder="Max ₹" />
       </div>
@@ -71,14 +71,14 @@
           </thead>
           <tbody id="screenerBody">
             <tr>
-              <td colspan="5" class="empty-row">Scanning NSE stocks...</td>
+              <td colspan="5" class="empty-row">Fetching stocks 1 to 30...</td>
             </tr>
           </tbody>
         </table>
       </div>
 
       <div class="footer-note">
-        Showing <span id="matchingCount">0</span> matching stocks
+        Showing <span id="matchingCount">0</span> matching stocks • Next batch starts at #<span id="nextStartNum">31</span>
       </div>
     </section>
   </main>
