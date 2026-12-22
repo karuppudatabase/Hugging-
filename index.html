@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NSE All Stocks Live Screener</title>
+  <title>NSE All Stocks Live Screener & 3-Gate Scanner</title>
   <link rel="stylesheet" href="style.css" />
   <script src="https://jsdelivr.net"></script>
 </head>
@@ -13,29 +13,28 @@
       <div class="header-block">
         <h1>NSE All Stocks Live Screener</h1>
         <p class="subtitle">
-          Loaded <strong id="loadedCount">0</strong> of <strong id="totalAvailableCount">0</strong> NSE stocks (All Prices) • Auto-refresh every 60s
+          Loaded <strong id="loadedCount">0</strong> of <strong id="totalAvailableCount">0</strong> NSE stocks (All Prices) • Auto-scanning 500 stocks/min
         </p>
       </div>
 
-      <!-- Live Batch Progress & Mover Banner -->
+      <!-- Live Scanner & Alert Banner -->
       <div id="moverBanner" class="mover-banner">
-        Initializing NSE stock list...
+        Initializing full NSE market scanner & 3-Gate Telegram alerts...
       </div>
 
-      <!-- Search & Action Buttons -->
+      <!-- Search & Export Toolbar (Next 30 button removed) -->
       <div class="toolbar-row">
         <input
           type="text"
           id="searchInput"
-          placeholder="Search any NSE symbol (e.g. RELIANCE, TATA, MRF)..."
+          placeholder="Search any NSE symbol (e.g. WENDT, RELIANCE, TATA)..."
         />
-        <button id="refreshBtn" class="btn btn-blue">Next 30 Stocks</button>
         <button id="exportBtn" class="btn btn-purple">Export Excel</button>
       </div>
 
       <div class="sub-toolbar">
         <button id="openNewsBtn" class="btn btn-light">📰 Open News</button>
-        <button id="sendTgBtn" class="btn btn-light">✈️ Send 5%–7% Alert</button>
+        <button id="scanGateBtn" class="btn btn-blue">🚀 Run 3-Gate Alert Scan</button>
         <button id="toggleLogsBtn" class="btn btn-light">📋 Logs (<span id="logCount">0</span>)</button>
       </div>
 
@@ -72,14 +71,14 @@
           </thead>
           <tbody id="screenerBody">
             <tr>
-              <td colspan="5" class="empty-row">Fetching stocks 1 to 30...</td>
+              <td colspan="5" class="empty-row">Loading all NSE stocks...</td>
             </tr>
           </tbody>
         </table>
       </div>
 
       <div class="footer-note">
-        Showing <span id="matchingCount">0</span> matching stocks • Next batch starts at #<span id="nextStartNum">31</span>
+        Showing <span id="matchingCount">0</span> matching stocks (All NSE EQ Stocks)
       </div>
 
       <!-- Collapsible Live Log Box -->
