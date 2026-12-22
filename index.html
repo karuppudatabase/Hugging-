@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NSE Live Watchlist & Telegram Bot (Free)</title>
+  <title>NSE All Stocks Live Watchlist & Telegram Bot</title>
   <link rel="stylesheet" href="style.css" />
   <script src="https://jsdelivr.net"></script>
 </head>
@@ -11,13 +11,13 @@
   <header class="topbar">
     <div class="brand">
       <span class="dot"></span>
-      <h1>NSE Live Watchlist</h1>
+      <h1>NSE All Stocks Watchlist</h1>
     </div>
-    <span id="countBadge">0 Stocks</span>
+    <span id="countBadge">0 Watchlist • 0 NSE Available</span>
   </header>
 
   <main class="container">
-    <!-- Telegram Config (Saved locally in your browser) -->
+    <!-- Telegram Config -->
     <section class="card">
       <div class="row">
         <input type="password" id="tgTokenInput" placeholder="Telegram Bot Token (e.g. 123456:ABC...)" />
@@ -27,26 +27,34 @@
       </div>
     </section>
 
-    <!-- Add Stocks & Excel Controls -->
+    <!-- All NSE Stocks Search, Load & Excel Controls -->
     <section class="card">
       <div class="row">
-        <input type="text" id="symbolInput" placeholder="Add NSE Symbol (e.g. RELIANCE, TCS, INFY, SBIN)..." />
+        <input
+          type="text"
+          id="symbolInput"
+          list="allNseSymbolsList"
+          placeholder="Search all 2,000+ NSE stocks (e.g. RELIANCE, TATASTEEL, ZOMATO)..."
+        />
+        <datalist id="allNseSymbolsList"></datalist>
         <button id="addSymbolBtn" class="btn btn-primary">+ Add</button>
+        <button id="loadAllNseBtn" class="btn btn-accent">Load All NSE Stocks</button>
+        <button id="clearWatchlistBtn" class="btn btn-secondary">Reset List</button>
+      </div>
+
+      <div class="row">
+        <input type="text" id="searchInput" placeholder="Filter watchlist table..." />
         <label class="btn btn-secondary">
           Upload Excel
           <input type="file" id="excelUploadInput" accept=".xlsx,.xls,.csv" hidden />
         </label>
         <button id="exportExcelBtn" class="btn btn-secondary">Export Excel</button>
-      </div>
-
-      <div class="row">
-        <input type="text" id="searchInput" placeholder="Filter watchlist..." />
         <button id="refreshNowBtn" class="btn btn-secondary">Refresh Prices</button>
-        <button id="scanWatchlistBtn" class="btn btn-accent">Scan & Alert Telegram</button>
+        <button id="scanWatchlistBtn" class="btn btn-accent">Send Telegram Snapshot</button>
       </div>
 
       <div class="status-bar">
-        <span id="statusText">Ready • Auto-refresh every 10s</span>
+        <span id="statusText">Loading official NSE equity directory...</span>
       </div>
     </section>
 
@@ -55,6 +63,7 @@
       <table>
         <thead>
           <tr>
+            <th>#</th>
             <th>Symbol</th>
             <th>Live Price (₹)</th>
             <th>Change</th>
