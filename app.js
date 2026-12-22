@@ -1,6 +1,39 @@
 const DEFAULT_TG_TOKEN = "__TELEGRAM_BOT_TOKEN__";
 const DEFAULT_TG_CHAT_ID = "__TELEGRAM_CHAT_ID__";
-const SYM_CACHE_KEY = "nse_screener_all_symbols_v3";
+const CF_WORKER_HOST = "hugging.karuppasamyvadivelsvbt1234.workers.dev";
+const SYM_CACHE_KEY = "nse_screener_all_symbols_v6";
+
+const logList = [];
+function appLog(msg, level = "INFO") {
+  const time = new Date().toLocaleTimeString("en-IN", { hour12: false });
+  const entry = `${time} [${level}] ${msg}`;
+  logList.unshift(entry);
+  if (logList.length > 150) logList.pop();
+
+  const countEl = document.getElementById("logCount");
+  const outEl = document.getElementById("logOutput");
+  if (countEl) countEl.textContent = logList.length;
+  if (outEl) outEl.textContent = logList.join("\n");
+
+  if (level === "ERROR" || level === "TYPE_ERROR") {
+    console.error(entry);
+  } else {
+    console.log(entry);
+  }
+}
+
+window.addEventListener("error", event => {
+  const errType = event.error?.name || "RuntimeError";
+  const loc = event.filename ? ` (${event.filename.split("/").pop()}:${event.lineno}:${event.colno})` : "";
+  appLog(`${errType}: ${event.message}${loc}`, "TYPE_ERROR");
+});
+
+window.addEventListener("unhandledrejection", event => {
+  const reason = event.reason;
+  const errType = reason?.name || "PromiseRejection";
+  const msg = reason?.message || String(reason);
+  appLog(`${errType}: ${msg}`, "TYPE_ERROR");
+});
 
 const SEED_SYMBOLS = [
   "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "BHARTIARTL", "SBIN", "INFY",
@@ -41,6 +74,12 @@ const countAllEl = document.getElementById("countAll");
 const countHighEl = document.getElementById("countHigh");
 const countLowEl = document.getElementById("countLow");
 
+function getApiBase() {
+  return window.location.hostname.endsWith("workers.dev")
+    ? ""
+    : "https://" + CF_WORKER_HOST;
+}
+
 function getCreds() {
   return {
     token: DEFAULT_TG_TOKEN.startsWith("__") ? "" : DEFAULT_TG_TOKEN.trim(),
@@ -48,50 +87,28 @@ function getCreds() {
   };
 }
 
-// Replace "hugging.YOUR-SUBDOMAIN.workers.dev" with your actual Cloudflare Worker domain from Overview
-const CF_WORKER_HOST = "hugging.karuppasamyvadivelsvbt1234.workers.dev";
-
-async function fetchTextViaProxy(targetUrl) {
-  const isCf = window.location.hostname.endsWith("workers.dev");
-  const proxyEndpoint = isCf
-    ? "/api/proxy?url=" + encodeURIComponent(targetUrl)
-    : "https://" + CF_WORKER_HOST + "/api/proxy?url=" + encodeURIComponent(targetUrl);
-
-  const res = await fetch(proxyEndpoint);
-  if (!res.ok) throw new Error("Proxy error " + res.status);
-  return await res.text();
-}
-
-
-
-  for (const ep of endpoints) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 7000);
-      const res = await fetch(ep.url, { signal: controller.signal });
-      clearTimeout(timer);
-      if (!res.ok) continue;
-
-      if (ep.wrapped) {
-        const json = await res.json();
-        if (json && json.contents) return json.contents;
-      } else {
-        const txt = await res.text();
-        if (txt && txt.length > 50) return txt;
-      }
-    } catch (e) {}
+async function safeFetchJson(url, options) {
+  const res = await fetch(url, options);
+  const rawText = await res.text();
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} on ${url}: ${rawText.slice(0, 120)}`);
   }
-  throw new Error("Proxy timeout");
+  try {
+    return JSON.parse(rawText);
+  } catch (e) {
+    throw new TypeError(`Invalid JSON from ${url}: ${rawText.slice(0, 120)}`);
+  }
 }
 
 async function sendTelegram(htmlText) {
   const { token, chatId } = getCreds();
   if (!token || !chatId) {
-    alert("Telegram secrets not injected. Check TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID in GitHub Secrets.");
+    appLog("Telegram secrets missing (check TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID)", "ERROR");
+    alert("Telegram secrets not injected. Check GitHub Secrets.");
     return false;
   }
   const host = ["api", "telegram", "org"].join(".");
-  const res = await fetch(`https://${host}/bot${token}/sendMessage`, {
+  const data = await safeFetchJson(`https://${host}/bot${token}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -101,120 +118,54 @@ async function sendTelegram(htmlText) {
       disable_web_page_preview: true
     })
   });
-  const data = await res.json();
+  appLog(
+    data.ok ? "Telegram alert sent successfully" : `Telegram API error: ${data.description}`,
+    data.ok ? "INFO" : "ERROR"
+  );
   return Boolean(data.ok);
 }
 
 async function loadAllNseSymbols() {
-  totalAvailableCountEl.textContent = allSymbols.length;
+  if (totalAvailableCountEl) totalAvailableCountEl.textContent = allSymbols.length;
   try {
     const cached = JSON.parse(localStorage.getItem(SYM_CACHE_KEY) || "null");
-    if (cached && cached.symbols?.length > 500 && Date.now() - cached.time < 86400000) {
+    if (
+      cached &&
+      Array.isArray(cached.symbols) &&
+      cached.symbols.length > 500 &&
+      Date.now() - cached.time < 86400000
+    ) {
       allSymbols = cached.symbols;
-      totalAvailableCountEl.textContent = allSymbols.length;
+      if (totalAvailableCountEl) totalAvailableCountEl.textContent = allSymbols.length;
+      appLog(`Loaded ${allSymbols.length} NSE EQ symbols from cache`);
       return;
     }
-  } catch (e) {}
-
-  const nseHost = ["nsearchives", "nseindia", "com"].join(".");
-  const csvUrl = `https://${nseHost}/content/equities/EQUITY_L.csv`;
+  } catch (err) {
+    appLog(`Cache parse error: ${err.message}`, "ERROR");
+  }
 
   try {
-    const text = await fetchTextViaProxy(csvUrl);
-    if (text && text.includes("SYMBOL")) {
-      const lines = text.split(/\r?\n/);
-      const parsed = [];
-      for (let i = 1; i < lines.length; i++) {
-        const cols = lines[i].split(",");
-        const sym = (cols[0] || "").trim().toUpperCase();
-        const ser = (cols[2] || "").trim().toUpperCase();
-        if (sym && ser === "EQ") parsed.push(sym);
-      }
-      if (parsed.length > 500) {
-        allSymbols = [...new Set(parsed)].sort();
-        localStorage.setItem(SYM_CACHE_KEY, JSON.stringify({ time: Date.now(), symbols: allSymbols }));
-        totalAvailableCountEl.textContent = allSymbols.length;
-      }
+    const data = await safeFetchJson(`${getApiBase()}/api/symbols`);
+    const list = Array.isArray(data) ? data : data?.symbols || [];
+    if (data?.error) appLog(`Worker /api/symbols warning: ${data.error}`, "ERROR");
+    if (list.length > 500) {
+      allSymbols = list;
+      localStorage.setItem(SYM_CACHE_KEY, JSON.stringify({ time: Date.now(), symbols: allSymbols }));
+      if (totalAvailableCountEl) totalAvailableCountEl.textContent = allSymbols.length;
+      appLog(`Fetched ${allSymbols.length} NSE EQ symbols from worker`);
+    } else {
+      appLog(`Using ${allSymbols.length} seed symbols (worker returned ${list.length})`, "ERROR");
     }
-  } catch (e) {}
-}
-
-// Primary: Google Finance Live NSE Quote | Fallback: Yahoo Finance v8 Chart
-async function fetchQuote(sym) {
-  // 1. Google Finance Quote Page (Works 24/7 with live price & previous close)
-  try {
-    const gHost = ["www", "google", "com"].join(".");
-    const gUrl = `https://${gHost}/finance/quote/${encodeURIComponent(sym)}:NSE`;
-    const html = await fetchTextViaProxy(gUrl);
-
-    const priceMatch = html.match(/data-last-price="([0-9.,]+)"/);
-    if (priceMatch) {
-      const price = parseFloat(priceMatch[1].replace(/,/g, ""));
-      if (price > 0) {
-        const prevMatch = html.match(/Previous close<\/div>[\s\S]{0,180}?>₹?([0-9.,]+)</i);
-        const prev = prevMatch ? parseFloat(prevMatch[1].replace(/,/g, "")) : price;
-
-        const rangeMatch = html.match(/Day range<\/div>[\s\S]{0,220}?>₹?([0-9.,]+)\s*-\s*₹?([0-9.,]+)</i);
-        const low = rangeMatch ? Math.min(parseFloat(rangeMatch[1].replace(/,/g, "")), price) : price;
-        const high = rangeMatch ? Math.max(parseFloat(rangeMatch[2].replace(/,/g, "")), price) : price;
-
-        const diff = price - prev;
-        const pct = prev > 0 ? (diff / prev) * 100 : 0;
-
-        return {
-          symbol: sym,
-          price,
-          diff,
-          pct,
-          high,
-          low,
-          highCurr: Math.max(0, high - price),
-          currLow: Math.max(0, price - low)
-        };
-      }
-    }
-  } catch (e) {}
-
-  // 2. Yahoo Finance Fallback
-  try {
-    const yHost = ["query2", "finance", "yahoo", "com"].join(".");
-    const yUrl = `https://${yHost}/v8/finance/chart/${encodeURIComponent(sym)}.NS?interval=1d&range=2d`;
-    const raw = await fetchTextViaProxy(yUrl);
-    const json = JSON.parse(raw);
-    const result = json?.chart?.result?.[0];
-    const meta = result?.meta || {};
-    const quote = result?.indicators?.quote?.[0] || {};
-
-    const price = Number(meta.regularMarketPrice || 0);
-    if (price > 0) {
-      const prev = Number(meta.chartPreviousClose || meta.previousClose || price);
-      const highs = (quote.high || []).filter(v => typeof v === "number");
-      const lows = (quote.low || []).filter(v => typeof v === "number");
-      const high = Math.max(highs.length ? highs[highs.length - 1] : price, price);
-      const low = Math.min(lows.length ? lows[lows.length - 1] : price, price);
-      const diff = price - prev;
-      const pct = prev > 0 ? (diff / prev) * 100 : 0;
-
-      return {
-        symbol: sym,
-        price,
-        diff,
-        pct,
-        high,
-        low,
-        highCurr: Math.max(0, high - price),
-        currLow: Math.max(0, price - low)
-      };
-    }
-  } catch (e) {}
-
-  return null;
+  } catch (err) {
+    appLog(`loadAllNseSymbols failed: ${err.name} - ${err.message}`, "ERROR");
+  }
 }
 
 function renderTable() {
-  const query = searchInput.value.trim().toUpperCase();
+  const query = (searchInput?.value || "").trim().toUpperCase();
   const priceFiltered = Object.values(stockMap).filter(s => {
-    if (query && !s.symbol.includes(query)) return false;
+    if (!s || typeof s.price !== "number") return false;
+    if (query && !String(s.symbol || "").includes(query)) return false;
     if (s.price < minPrice || s.price > maxPrice) return false;
     return true;
   });
@@ -222,9 +173,9 @@ function renderTable() {
   const highList = priceFiltered.filter(s => s.diff > 0);
   const lowList = priceFiltered.filter(s => s.diff < 0);
 
-  countAllEl.textContent = priceFiltered.length;
-  countHighEl.textContent = highList.length;
-  countLowEl.textContent = lowList.length;
+  if (countAllEl) countAllEl.textContent = priceFiltered.length;
+  if (countHighEl) countHighEl.textContent = highList.length;
+  if (countLowEl) countLowEl.textContent = lowList.length;
 
   let finalRows = priceFiltered;
   if (dirFilter === "high") finalRows = highList;
@@ -236,10 +187,10 @@ function renderTable() {
     if (typeof valA === "string") {
       return sortAsc ? valA.localeCompare(valB) : valB.localeCompare(valA);
     }
-    return sortAsc ? valA - valB : valB - valA;
+    return sortAsc ? Number(valA || 0) - Number(valB || 0) : Number(valB || 0) - Number(valA || 0);
   });
 
-  matchingCountEl.textContent = finalRows.length;
+  if (matchingCountEl) matchingCountEl.textContent = finalRows.length;
 
   if (!finalRows.length) {
     screenerBody.innerHTML = `<tr><td colspan="5" class="empty-row">Waiting for live stock quotes...</td></tr>`;
@@ -253,10 +204,10 @@ function renderTable() {
       return `
         <tr>
           <td><strong>${s.symbol}</strong></td>
-          <td>₹${s.price.toFixed(2)}</td>
-          <td class="${cls}">${sign}₹${s.diff.toFixed(2)} (${sign}${s.pct.toFixed(2)}%)</td>
-          <td>₹${s.highCurr.toFixed(2)}</td>
-          <td>₹${s.currLow.toFixed(2)}</td>
+          <td>₹${Number(s.price).toFixed(2)}</td>
+          <td class="${cls}">${sign}₹${Number(s.diff).toFixed(2)} (${sign}${Number(s.pct).toFixed(2)}%)</td>
+          <td>₹${Number(s.highCurr).toFixed(2)}</td>
+          <td>₹${Number(s.currLow).toFixed(2)}</td>
         </tr>
       `;
     })
@@ -267,76 +218,110 @@ async function scanNextBatch(batchSize = 30) {
   if (isScanning) return;
   isScanning = true;
 
-  const startNum = (batchCursor % allSymbols.length) + 1;
-  const endNum = Math.min(startNum + batchSize - 1, allSymbols.length);
-  const nextNum = (endNum % allSymbols.length) + 1;
-  nextStartNumEl.textContent = nextNum;
+  try {
+    const startNum = (batchCursor % allSymbols.length) + 1;
+    const endNum = Math.min(startNum + batchSize - 1, allSymbols.length);
+    const nextNum = (endNum % allSymbols.length) + 1;
+    if (nextStartNumEl) nextStartNumEl.textContent = nextNum;
 
-  const batch = [];
-  for (let i = 0; i < batchSize; i++) {
-    batch.push(allSymbols[batchCursor % allSymbols.length]);
-    batchCursor++;
+    const batch = [];
+    for (let i = 0; i < batchSize; i++) {
+      batch.push(allSymbols[batchCursor % allSymbols.length]);
+      batchCursor++;
+    }
+
+    let completed = 0;
+    for (let i = 0; i < batch.length; i += 10) {
+      const chunk = batch.slice(i, i + 10);
+      const curEnd = Math.min(startNum + i + chunk.length - 1, endNum);
+      moverBannerEl.textContent = `⏳ Fetching current ${startNum}–${curEnd} (${completed}/${batch.length} done) • Next batch: #${nextNum}...`;
+
+      try {
+        const payload = await safeFetchJson(
+          `${getApiBase()}/api/quotes?syms=${encodeURIComponent(chunk.join(","))}`
+        );
+        const items = Array.isArray(payload) ? payload : payload?.quotes || [];
+        const errs = payload?.errors || [];
+
+        items.forEach(item => {
+          if (item && item.symbol) stockMap[item.symbol] = item;
+        });
+
+        appLog(`Chunk ${startNum + i}–${curEnd}: loaded ${items.length}/${chunk.length} quotes`);
+        if (errs.length > 0) {
+          appLog(`Chunk errors (${errs.length}): ${errs.slice(0, 3).join(" | ")}`, "ERROR");
+        }
+      } catch (err) {
+        appLog(`Chunk fetch error: ${err.name} - ${err.message}`, "ERROR");
+      }
+
+      completed += chunk.length;
+      if (loadedCountEl) loadedCountEl.textContent = Object.keys(stockMap).length;
+      renderTable();
+    }
+
+    const allLoaded = Object.values(stockMap);
+    const movers = allLoaded.filter(s => Math.abs(s.pct) >= 5 && Math.abs(s.pct) <= 7);
+        if (movers.length > 0) {
+      const preview = movers
+        .slice(0, 4)
+        .map(m => `${m.symbol} (${m.pct >= 0 ? "+" : ""}${m.pct.toFixed(2)}%)`)
+        .join(", ");
+      moverBannerEl.textContent = `✅ Completed ${startNum}–${endNum} • Next: #${nextNum} | 🔥 5%–7% Movers: ${preview}`;
+    } else {
+      moverBannerEl.textContent = `✅ Completed ${startNum}–${endNum} (${allLoaded.length} live) • Next batch starts at #${nextNum}`;
+    }
+  } finally {
+    isScanning = false;
   }
+}
 
-  let completedInBatch = 0;
-  for (let i = 0; i < batch.length; i += 5) {
-        const slice = batch.slice(i, i + 5);
-    const currentEnd = Math.min(startNum + i + slice.length - 1, endNum);
-    moverBannerEl.textContent = `⏳ Fetching current ${startNum}–${currentEnd} (${completedInBatch}/${batch.length} done) • Next batch: #${nextNum}...`;
+const toggleLogsBtn = document.getElementById("toggleLogsBtn");
+if (toggleLogsBtn) {
+  toggleLogsBtn.onclick = () => document.getElementById("logPanel")?.classList.toggle("hidden");
+}
 
-    await Promise.all(
-      slice.map(async sym => {
-        try {
-          const item = await fetchQuote(sym);
-          if (item) stockMap[sym] = item;
-        } catch (e) {}
-        completedInBatch++;
-      })
-    );
-
-    loadedCountEl.textContent = Object.keys(stockMap).length;
-    renderTable();
-  }
-
-  const allLoaded = Object.values(stockMap);
-  const movers = allLoaded.filter(s => Math.abs(s.pct) >= 5 && Math.abs(s.pct) <= 7);
-  if (movers.length > 0) {
-    const preview = movers
-      .slice(0, 4)
-      .map(m => `${m.symbol} (${m.pct >= 0 ? "+" : ""}${m.pct.toFixed(2)}%)`)
-      .join(", ");
-    moverBannerEl.textContent = `✅ Completed ${startNum}–${endNum} • Next: #${nextNum} | 🔥 5%–7% Movers: ${preview}`;
-  } else {
-    moverBannerEl.textContent = `✅ Completed ${startNum}–${endNum} (${allLoaded.length} live) • Next batch starts at #${nextNum}`;
-  }
-
-  isScanning = false;
+const clearLogsBtn = document.getElementById("clearLogsBtn");
+if (clearLogsBtn) {
+  clearLogsBtn.onclick = () => {
+    logList.length = 0;
+    const countEl = document.getElementById("logCount");
+    const outEl = document.getElementById("logOutput");
+    if (countEl) countEl.textContent = "0";
+    if (outEl) outEl.textContent = "Logs cleared.";
+  };
 }
 
 let searchTimer = null;
-searchInput.oninput = () => {
-  renderTable();
-  clearTimeout(searchTimer);
-  const q = searchInput.value.trim().toUpperCase();
-  if (q.length >= 2) {
-    searchTimer = setTimeout(async () => {
-      const matches = allSymbols.filter(s => s.includes(q) && !stockMap[s]).slice(0, 8);
-      if (matches.length > 0) {
-        moverBannerEl.textContent = `🔍 Fetching live quote for "${q}"...`;
-        await Promise.all(
-          matches.map(async sym => {
-            try {
-              const item = await fetchQuote(sym);
-              if (item) stockMap[sym] = item;
-            } catch (e) {}
-          })
-        );
-        loadedCountEl.textContent = Object.keys(stockMap).length;
-        renderTable();
-      }
-    }, 350);
-  }
-};
+if (searchInput) {
+  searchInput.oninput = () => {
+    renderTable();
+    clearTimeout(searchTimer);
+    const q = searchInput.value.trim().toUpperCase();
+    if (q.length >= 2) {
+      searchTimer = setTimeout(async () => {
+        const matches = allSymbols.filter(s => s.includes(q) && !stockMap[s]).slice(0, 10);
+        if (matches.length > 0) {
+          moverBannerEl.textContent = `🔍 Fetching live quote for "${q}"...`;
+          try {
+            const payload = await safeFetchJson(
+              `${getApiBase()}/api/quotes?syms=${encodeURIComponent(matches.join(","))}`
+            );
+            const items = Array.isArray(payload) ? payload : payload?.quotes || [];
+            items.forEach(item => {
+              if (item && item.symbol) stockMap[item.symbol] = item;
+            });
+            appLog(`Search "${q}": fetched ${items.length} quote(s)`);
+          } catch (err) {
+            appLog(`Search fetch error: ${err.message}`, "ERROR");
+          }
+          if (loadedCountEl) loadedCountEl.textContent = Object.keys(stockMap).length;
+          renderTable();
+        }
+      }, 350);
+    }
+  };
+}
 
 document.querySelectorAll(".pill").forEach(btn => {
   btn.onclick = () => {
@@ -344,24 +329,24 @@ document.querySelectorAll(".pill").forEach(btn => {
     btn.classList.add("active");
     minPrice = Number(btn.dataset.min);
     maxPrice = Number(btn.dataset.max);
-    minPriceInput.value = "";
-    maxPriceInput.value = "";
+    if (minPriceInput) minPriceInput.value = "";
+    if (maxPriceInput) maxPriceInput.value = "";
     renderTable();
   };
 });
 
 function applyCustomRange() {
-  const customMin = Number(minPriceInput.value);
-  const customMax = Number(maxPriceInput.value);
-  if (minPriceInput.value !== "" || maxPriceInput.value !== "") {
+  const customMin = Number(minPriceInput?.value);
+  const customMax = Number(maxPriceInput?.value);
+  if ((minPriceInput && minPriceInput.value !== "") || (maxPriceInput && maxPriceInput.value !== "")) {
     document.querySelectorAll(".pill").forEach(b => b.classList.remove("active"));
     minPrice = minPriceInput.value !== "" ? customMin : 0;
     maxPrice = maxPriceInput.value !== "" ? customMax : Infinity;
     renderTable();
   }
 }
-minPriceInput.oninput = applyCustomRange;
-maxPriceInput.oninput = applyCustomRange;
+if (minPriceInput) minPriceInput.oninput = applyCustomRange;
+if (maxPriceInput) maxPriceInput.oninput = applyCustomRange;
 
 document.querySelectorAll(".dir-btn").forEach(btn => {
   btn.onclick = () => {
@@ -385,67 +370,89 @@ document.querySelectorAll("th[data-sort]").forEach(th => {
   };
 });
 
-document.getElementById("refreshBtn").onclick = () => scanNextBatch(30);
+const refreshBtn = document.getElementById("refreshBtn");
+if (refreshBtn) refreshBtn.onclick = () => scanNextBatch(30);
 
-document.getElementById("exportBtn").onclick = () => {
-  const rows = Object.values(stockMap).map(s => ({
-    Symbol: s.symbol,
-    "Live Price (INR)": Number(s.price.toFixed(2)),
-    "Value Diff": Number(s.diff.toFixed(2)),
-    "Change (%)": Number(s.pct.toFixed(2)),
-    "High - Curr": Number(s.highCurr.toFixed(2)),
-    "Curr - Low": Number(s.currLow.toFixed(2))
-  }));
-  const ws = XLSX.utils.json_to_sheet(rows);
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, "NSE All Stocks");
-  XLSX.writeFile(wb, "NSE_All_Stocks_Screener.xlsx");
-};
+const exportBtn = document.getElementById("exportBtn");
+if (exportBtn) {
+  exportBtn.onclick = () => {
+    if (typeof XLSX === "undefined") {
+      appLog("TypeError: XLSX library not loaded (check SheetJS script tag in index.html)", "TYPE_ERROR");
+      return;
+    }
+    const rows = Object.values(stockMap).map(s => ({
+      Symbol: s.symbol,
+      "Live Price (INR)": Number(s.price.toFixed(2)),
+      "Value Diff": Number(s.diff.toFixed(2)),
+      "Change (%)": Number(s.pct.toFixed(2)),
+      "High - Curr": Number(s.highCurr.toFixed(2)),
+      "Curr - Low": Number(s.currLow.toFixed(2))
+    }));
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "NSE All Stocks");
+    XLSX.writeFile(wb, "NSE_All_Stocks_Screener.xlsx");
+    appLog(`Exported ${rows.length} stocks to Excel`);
+  };
+}
 
-document.getElementById("sendTgBtn").onclick = async () => {
-  const movers = Object.values(stockMap).filter(s => Math.abs(s.pct) >= 5 && Math.abs(s.pct) <= 7);
-  const list = movers.length ? movers : Object.values(stockMap).slice(0, 15);
-  if (!list.length) return alert("Wait a few seconds for stocks to load first.");
-  const lines = list.map(
-    s => `${s.pct >= 0 ? "🟢" : "🔴"} <b>${s.symbol}</b>: ₹${s.price.toFixed(2)} (${s.pct >= 0 ? "+" : ""}${s.pct.toFixed(2)}%)`
-  );
-  const ok = await sendTelegram(`📊 <b>NSE All Stocks Screener</b>\n\n` + lines.join("\n"));
-  alert(ok ? "Alert sent to Telegram!" : "Failed to send alert.");
-};
+const sendTgBtn = document.getElementById("sendTgBtn");
+if (sendTgBtn) {
+  sendTgBtn.onclick = async () => {
+    const movers = Object.values(stockMap).filter(s => Math.abs(s.pct) >= 5 && Math.abs(s.pct) <= 7);
+    const list = movers.length ? movers : Object.values(stockMap).slice(0, 15);
+    if (!list.length) return alert("Wait a few seconds for stocks to load first.");
+    const lines = list.map(
+      s => `${s.pct >= 0 ? "🟢" : "🔴"} <b>${s.symbol}</b>: ₹${s.price.toFixed(2)} (${s.pct >= 0 ? "+" : ""}${s.pct.toFixed(2)}%)`
+    );
+    const ok = await sendTelegram(`📊 <b>NSE All Stocks Screener</b>\n\n` + lines.join("\n"));
+    alert(ok ? "Alert sent to Telegram!" : "Failed to send alert.");
+  };
+}
 
-document.getElementById("openNewsBtn").onclick = async () => {
-  const modal = document.getElementById("newsModal");
-  const newsList = document.getElementById("newsList");
-  modal.classList.remove("hidden");
-  newsList.innerHTML = "Loading latest NSE market headlines...";
+const openNewsBtn = document.getElementById("openNewsBtn");
+if (openNewsBtn) {
+  openNewsBtn.onclick = async () => {
+    const modal = document.getElementById("newsModal");
+    const newsList = document.getElementById("newsList");
+    modal?.classList.remove("hidden");
+    if (newsList) newsList.innerHTML = "Loading latest NSE market headlines...";
 
-  try {
-    const gHost = ["news", "google", "com"].join(".");
-    const rssUrl = `https://${gHost}/rss/search?q=${encodeURIComponent("NSE stock market India when:1d")}&hl=en-IN&gl=IN&ceid=IN:en`;
-    const xmlText = await fetchTextViaProxy(rssUrl);
-    const doc = new DOMParser().parseFromString(xmlText, "text/xml");
-    const items = Array.from(doc.querySelectorAll("item")).slice(0, 15);
+    try {
+      const gHost = ["news", "google", "com"].join(".");
+      const rssUrl = `https://${gHost}/rss/search?q=${encodeURIComponent("NSE stock market India when:1d")}&hl=en-IN&gl=IN&ceid=IN:en`;
+      const res = await fetch(`${getApiBase()}/api/proxy?url=${encodeURIComponent(rssUrl)}`);
+      const xmlText = await res.text();
+      const doc = new DOMParser().parseFromString(xmlText, "text/xml");
+      const items = Array.from(doc.querySelectorAll("item")).slice(0, 15);
 
-    newsList.innerHTML = items.length
-      ? items
-          .map(it => {
-            const title = it.querySelector("title")?.textContent || "";
-            const link = it.querySelector("link")?.textContent || "#";
-            const pub = it.querySelector("pubDate")?.textContent || "";
-            return `<div class="news-item"><a href="${link}" target="_blank" rel="noopener">${title}</a><div style="color:#64748b;font-size:0.75rem;margin-top:2px;">${pub}</div></div>`;
-          })
-          .join("")
-      : "No recent headlines found.";
-  } catch (e) {
-    newsList.innerHTML = "Could not load news feed right now.";
-  }
-};
+      if (newsList) {
+        newsList.innerHTML = items.length
+          ? items
+              .map(it => {
+                const title = it.querySelector("title")?.textContent || "";
+                const link = it.querySelector("link")?.textContent || "#";
+                const pub = it.querySelector("pubDate")?.textContent || "";
+                return `<div class="news-item"><a href="${link}" target="_blank" rel="noopener">${title}</a><div style="color:#64748b;font-size:0.75rem;margin-top:2px;">${pub}</div></div>`;
+              })
+              .join("")
+          : "No recent headlines found.";
+      }
+      appLog(`Loaded ${items.length} market news items`);
+    } catch (err) {
+      appLog(`News load error: ${err.message}`, "ERROR");
+      if (newsList) newsList.innerHTML = "Could not load news feed right now.";
+    }
+  };
+}
 
-document.getElementById("closeNewsBtn").onclick = () => {
-  document.getElementById("newsModal").classList.add("hidden");
-};
+const closeNewsBtn = document.getElementById("closeNewsBtn");
+if (closeNewsBtn) {
+  closeNewsBtn.onclick = () => document.getElementById("newsModal")?.classList.add("hidden");
+}
 
 (async () => {
+  appLog(`App booted on ${window.location.hostname || "local"}`);
   await loadAllNseSymbols();
   await scanNextBatch(30);
   setInterval(() => scanNextBatch(30), 60000);
