@@ -48,13 +48,20 @@ function getCreds() {
   };
 }
 
+// Replace "hugging.YOUR-SUBDOMAIN.workers.dev" with your actual Cloudflare Worker domain from Overview
+const CF_WORKER_HOST = "hugging.YOUR-SUBDOMAIN.workers.dev";
+
 async function fetchTextViaProxy(targetUrl) {
-  const encoded = encodeURIComponent(targetUrl);
-  const endpoints = [
-    { url: "https://api." + "allorigins.win/get?url=" + encoded, wrapped: true },
-    { url: "https://api." + "https://codetabs.com" + encoded, wrapped: false },
-    { url: "https://corsproxy." + "io/?" + encoded, wrapped: false }
-  ];
+  const isCf = window.location.hostname.endsWith("workers.dev");
+  const proxyEndpoint = isCf
+    ? "/api/proxy?url=" + encodeURIComponent(targetUrl)
+    : "https://" + CF_WORKER_HOST + "/api/proxy?url=" + encodeURIComponent(targetUrl);
+
+  const res = await fetch(proxyEndpoint);
+  if (!res.ok) throw new Error("Proxy error " + res.status);
+  return await res.text();
+}
+
 
   for (const ep of endpoints) {
     try {
