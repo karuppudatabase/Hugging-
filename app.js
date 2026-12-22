@@ -45,7 +45,7 @@ let isGateScanning = false;
 let minPrice = 0;
 let maxPrice = Infinity;
 let dirFilter = "all";
-let sortCol = "diff";
+let sortCol = "pct";
 let sortAsc = false;
 
 const loadedCountEl = document.getElementById("loadedCount");
@@ -147,7 +147,8 @@ function formatTelegram3GateMessage(a, alertNum) {
   const fmt = n => Number(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const liveInd = a.pctToday >= 0 ? "🟢" : "🔴";
   const pctSign = a.pctToday >= 0 ? "+" : "";
-  const nseLink = `https://www.` + `https://nseindia.com{encodeURIComponent(a.symbol)}`;
+  const nseHost = ["www", "nseindia", "com"].join(".");
+  const nseLink = `https://${nseHost}/get-quotes/equity?symbol=${encodeURIComponent(a.symbol)}`;
 
   const newsLines = a.gate1.items
     .map(it => {
@@ -228,8 +229,9 @@ async function run3GateScannerOnCandidates(candidateSyms) {
 
     for (const sym of pending) {
       try {
+      try {
         const analysis = await safeFetchJson(`${getApiBase()}/api/analyze-3gate?sym=${encodeURIComponent(sym)}`);
-                if (analysis?.passed) {
+        if (analysis?.passed) {
           alertedList.push(sym);
           await syncAlertedToTelegram(alertedList, pinnedId);
           const msg = formatTelegram3GateMessage(analysis, alertedList.length);
@@ -290,8 +292,8 @@ function renderTable() {
     return true;
   });
 
-  const highList = priceFiltered.filter(s => s.diff > 0);
-  const lowList = priceFiltered.filter(s => s.diff < 0);
+  const highList = priceFiltered.filter(s => s.pct > 0);
+  const lowList = priceFiltered.filter(s => s.pct < 0);
 
   if (countAllEl) countAllEl.textContent = priceFiltered.length;
   if (countHighEl) countHighEl.textContent = highList.length;
@@ -318,13 +320,13 @@ function renderTable() {
 
   screenerBody.innerHTML = finalRows
     .map(s => {
-      const cls = s.diff > 0 ? "pos" : s.diff < 0 ? "neg" : "";
-      const sign = s.diff > 0 ? "+" : "";
+      const cls = s.pct > 0 ? "pos" : s.pct < 0 ? "neg" : "";
+      const sign = s.pct > 0 ? "+" : "";
       return `
         <tr>
           <td><strong>${s.symbol}</strong></td>
           <td>₹${Number(s.price).toFixed(2)}</td>
-          <td class="${cls}">${sign}₹${Number(s.diff).toFixed(2)} (${sign}${Number(s.pct).toFixed(2)}%)</td>
+          <td class="${cls}">${sign}${Number(s.pct).toFixed(2)}% (${sign}₹${Number(s.diff).toFixed(2)})</td>
           <td>₹${Number(s.highCurr).toFixed(2)}</td>
           <td>₹${Number(s.currLow).toFixed(2)}</td>
         </tr>
@@ -448,15 +450,21 @@ document.querySelectorAll(".dir-btn").forEach(btn => {
     document.querySelectorAll(".dir-btn").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     dirFilter = btn.dataset.dir;
+    sortCol = "pct";
+    sortAsc = dirFilter === "low";
     renderTable();
   };
 });
 
 document.querySelectorAll("th[data-sort]").forEach(th => {
   th.onclick = () => {
-    const col = th.dataset.sort;
-    if (sortCol === col) sortAsc = !sortAsc;
-    else { sortCol = col; sortAsc = col === "symbol"; }
+    const col = th.dataset.sort === "diff" ? "pct" : th.dataset.sort;
+    if (sortCol === col) {
+      sortAsc = !sortAsc;
+    } else {
+      sortCol = col;
+      sortAsc = col === "symbol";
+    }
     renderTable();
   };
 });
@@ -469,8 +477,8 @@ document.getElementById("exportBtn").onclick = () => {
   const rows = Object.values(stockMap).map(s => ({
     Symbol: s.symbol,
     "Live Price (INR)": Number(s.price.toFixed(2)),
-    "Value Diff": Number(s.diff.toFixed(2)),
     "Change (%)": Number(s.pct.toFixed(2)),
+    "Value Diff": Number(s.diff.toFixed(2)),
     "High - Curr": Number(s.highCurr.toFixed(2)),
     "Curr - Low": Number(s.currLow.toFixed(2))
   }));
@@ -497,7 +505,7 @@ document.getElementById("openNewsBtn").onclick = async () => {
   newsList.innerHTML = "Loading latest NSE market headlines...";
   try {
     const gHost = ["news", "google", "com"].join(".");
-    const rssUrl = `https://${gHost}/rss/search?q=${encodeURIComponent("NSE stock market India when:1d")}&hl=en-IN&gl=IN&ceid=IN:en`;
+        const rssUrl = `https://${gHost}/rss/search?q=${encodeURIComponent("NSE stock market India when:1d")}&hl=en-IN&gl=IN&ceid=IN:en`;
     const res = await fetch(`${getApiBase()}/api/proxy?url=${encodeURIComponent(rssUrl)}`);
     const xmlText = await res.text();
     const doc = new DOMParser().parseFromString(xmlText, "text/xml");
@@ -528,4 +536,3 @@ document.getElementById("closeNewsBtn").onclick = () => {
   await scanNextBatch(500);
   setInterval(() => scanNextBatch(500), 60000);
 })();
-
