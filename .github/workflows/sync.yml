@@ -10,7 +10,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          git config --global credential.helper store
-          echo "https://Karuppuvadivel:${HF_TOKEN}@huggingface.co" > ~/.git-credentials
-          git push --force https://huggingface.co HEAD:main
+          SPACE="buy-to-get/karuppu"
+          HOST="huggingface.co"
+          git push --force "https://Karuppuvadivel:${HF_TOKEN}@${HOST}/spaces/${SPACE}" HEAD:main
           
