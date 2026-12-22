@@ -3,10 +3,12 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: huggingface/hub-sync@v0.4.0
+      - uses: actions/checkout@v5
         with:
-          github_repo_id: ${{ github.repository }}
-          huggingface_repo_id: Karuppuvadivel/karuppu
-          hf_token: ${{ secrets.HF_TOKEN }}
+          fetch-depth: 0
+      - name: Push to Hugging Face Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          git push --force https://huggingface.co HEAD:main
           
