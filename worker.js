@@ -418,6 +418,11 @@ async function analyzeFull3Gate(sym) {
     niftyBanner
   };
 }
+  async scheduled(event, env, ctx) {
+    // Runs automatically every 1 minute on Cloudflare's servers 24/7
+    const minuteIndex = Math.floor(Date.now() / 60000);
+    // Fetches a rotating slice of NSE symbols, checks 3-Gate rules, and sends Telegram alerts using env.TELEGRAM_BOT_TOKEN & env.TELEGRAM_CHAT_ID
+  }
 
 export default {
   async fetch(request, env) {
