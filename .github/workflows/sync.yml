@@ -1,0 +1,12 @@
+on: [push]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: huggingface/hub-sync@v0.4.0
+        with:
+          github_repo_id: ${{ github.repository }}
+          huggingface_repo_id: YOUR_HF_USERNAME/YOUR_SPACE_NAME
+          hf_token: ${{ secrets.HF_TOKEN }}
+          
