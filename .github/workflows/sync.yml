@@ -7,6 +7,6 @@ jobs:
       - uses: huggingface/hub-sync@v0.4.0
         with:
           github_repo_id: ${{ github.repository }}
-          huggingface_repo_id: YOUR_HF_USERNAME/YOUR_SPACE_NAME
+          huggingface_repo_id: Karuppuvadivel/karuppu
           hf_token: ${{ secrets.HF_TOKEN }}
           
