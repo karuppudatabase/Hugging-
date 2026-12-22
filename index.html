@@ -3,103 +3,92 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NSE All Stocks Live Screener & 3-Gate Scanner</title>
+  <title>NSE Auto Live Price Screener</title>
   <link rel="stylesheet" href="style.css" />
   <script src="https://jsdelivr.net"></script>
 </head>
 <body>
-  <main class="page-wrap">
-    <section class="screener-card">
-      <div class="header-block">
-        <h1>NSE All Stocks Live Screener</h1>
-        <p class="subtitle">
-          Loaded <strong id="loadedCount">0</strong> of <strong id="totalAvailableCount">0</strong> NSE stocks (All Prices) • Auto-scanning 500 stocks/min
-        </p>
-      </div>
+  <div class="container">
+    <h1>NSE All Stocks Live Screener</h1>
+    <div id="statusText" class="sub">Fetching NSE stock list automatically...</div>
 
-      <!-- Live Scanner & Alert Banner -->
-      <div id="moverBanner" class="mover-banner">
-        Initializing full NSE market scanner & 3-Gate Telegram alerts...
-      </div>
+    <!-- Alert Feed Bar -->
+    <div id="alertFeedBar" class="alert-bar">
+      Scanning NSE batches for 3-Gate (60%–90% Low + News) alerts...
+    </div>
 
-      <!-- Search & Export Toolbar (Next 30 button removed) -->
-      <div class="toolbar-row">
-        <input
-          type="text"
-          id="searchInput"
-          placeholder="Search any NSE symbol (e.g. WENDT, RELIANCE, TATA)..."
-        />
-        <button id="exportBtn" class="btn btn-purple">Export Excel</button>
-      </div>
+    <!-- Top Controls (Exact Original Method) -->
+    <div class="controls">
+      <input
+        type="text"
+        id="searchInput"
+        placeholder="Search symbol (e.g. WENDT, TATA, BANK)..."
+        oninput="renderTable()"
+      />
+      <button class="primary" onclick="loadAllStocks(true)">Refresh</button>
+      <button class="purple" onclick="exportExcel()">Export Excel</button>
+      <button id="newsToggleBtn" onclick="toggleNewsPanel()">📰 Open News</button>
+      <button id="logsToggleBtn" onclick="toggleLogsPanel()">📋 Logs (<span id="logCount">0</span>)</button>
+    </div>
 
-      <div class="sub-toolbar">
-        <button id="openNewsBtn" class="btn btn-light">📰 Open News</button>
-        <button id="scanGateBtn" class="btn btn-blue">🚀 Run 3-Gate Alert Scan</button>
-        <button id="toggleLogsBtn" class="btn btn-light">📋 Logs (<span id="logCount">0</span>)</button>
-      </div>
-
-      <!-- Price Range Filter Box -->
-      <div class="price-filter-box">
-        <span class="filter-label">Price Range (₹):</span>
-        <button class="pill active" data-min="0" data-max="9999999">All Prices</button>
-        <button class="pill" data-min="0" data-max="100">Under ₹100</button>
-        <button class="pill" data-min="100" data-max="500">₹100 – ₹500</button>
-        <button class="pill" data-min="500" data-max="1000">₹500 – ₹1,000</button>
-        <button class="pill" data-min="1000" data-max="9999999">₹1,000+</button>
-        <input type="number" id="minPriceInput" class="num-input" placeholder="Min ₹" />
-        <input type="number" id="maxPriceInput" class="num-input" placeholder="Max ₹" />
-      </div>
-
-      <!-- Direction Filter Pills -->
-      <div class="dir-pills">
-        <button class="dir-btn active" data-dir="all">All (<span id="countAll">0</span>)</button>
-        <button class="dir-btn" data-dir="high">High (+%) (<span id="countHigh">0</span>)</button>
-        <button class="dir-btn" data-dir="low">Low (-%) (<span id="countLow">0</span>)</button>
-      </div>
-
-      <!-- Sortable Table -->
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th data-sort="symbol">SYMBOL ⇅</th>
-              <th data-sort="price">LIVE PRICE ⇅</th>
-              <th data-sort="diff">VALUE DIFF ⇅</th>
-              <th data-sort="highCurr">HIGH - CURR ⇅</th>
-              <th data-sort="currLow">CURR - LOW ⇅</th>
-            </tr>
-          </thead>
-          <tbody id="screenerBody">
-            <tr>
-              <td colspan="5" class="empty-row">Loading all NSE stocks...</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-      <div class="footer-note">
-        Showing <span id="matchingCount">0</span> matching stocks (All NSE EQ Stocks)
-      </div>
-
-      <!-- Collapsible Live Log Box -->
-      <div id="logPanel" class="log-panel hidden">
-        <div class="log-head">
-          <strong>Live Activity & TypeError Logs</strong>
-          <button id="clearLogsBtn" class="btn btn-light" style="padding:4px 8px;font-size:0.75rem;">Clear</button>
+    <!-- Inline Live NSE Filings & Market News Panel (Restored from Original) -->
+    <div id="newsPanel" class="news-panel" style="display: none;">
+      <div class="news-header">
+        <strong>⚡ Live NSE Filings &amp; Market News</strong>
+        <div>
+          <button onclick="loadNewsPanel()">↻ Reload</button>
+          <button onclick="toggleNewsPanel()">✕ Close</button>
         </div>
-        <pre id="logOutput" class="log-output">Logs initialized...</pre>
       </div>
-    </section>
-  </main>
+      <div id="newsContent">Click "Open News" to load updates...</div>
+    </div>
 
-  <!-- News Modal -->
-  <div id="newsModal" class="modal hidden">
-    <div class="modal-card">
-      <div class="modal-head">
-        <h2>📰 Latest NSE Market News</h2>
-        <button id="closeNewsBtn" class="btn btn-light">✕ Close</button>
+    <!-- Inline Live Error & Activity Logs Panel -->
+    <div id="logsPanel" class="logs-panel" style="display: none;">
+      <div class="news-header">
+        <strong>📋 Live Activity &amp; TypeError Logs</strong>
+        <button onclick="clearLogs()">Clear</button>
       </div>
-      <div id="newsList" class="news-list">Loading latest market headlines...</div>
+      <pre id="logsContent">Logs initialized...</pre>
+    </div>
+
+    <!-- Price Range Bar (All Prices Unrestricted) -->
+    <div class="range-bar">
+      <span class="range-label">Price Range (₹):</span>
+      <button id="rng-all" class="active" onclick="setRange(null, null, 'rng-all')">All Prices</button>
+      <button id="rng-0-100" onclick="setRange(0, 100, 'rng-0-100')">Under ₹100</button>
+      <button id="rng-100-500" onclick="setRange(100, 500, 'rng-100-500')">₹100 – ₹500</button>
+      <button id="rng-500-1000" onclick="setRange(500, 1000, 'rng-500-1000')">₹500 – ₹1,000</button>
+      <button id="rng-1000-plus" onclick="setRange(1000, null, 'rng-1000-plus')">₹1,000+</button>
+      <input type="number" id="minPrice" placeholder="Min ₹" oninput="applyCustomRange()" />
+      <input type="number" id="maxPrice" placeholder="Max ₹" oninput="applyCustomRange()" />
+    </div>
+
+    <!-- Direction Filter Bar -->
+    <div class="controls">
+      <button id="dir-all" class="active" onclick="setDir('all')">All (<span id="cnt-all">0</span>)</button>
+      <button id="dir-high" onclick="setDir('high')">High (+%) (<span id="cnt-high">0</span>)</button>
+      <button id="dir-low" onclick="setDir('low')">Low (-%) (<span id="cnt-low">0</span>)</button>
+    </div>
+
+    <!-- Table (Exact Original Classes & Sub-Values) -->
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th onclick="sortBy('symbol')">Symbol ⇅</th>
+            <th onclick="sortBy('price')">Live Price ⇅</th>
+            <th onclick="sortBy('pct')">Value Diff (%) ⇅</th>
+            <th onclick="sortBy('from_high')">High - Curr ⇅</th>
+            <th onclick="sortBy('from_low')">Curr - Low ⇅</th>
+          </tr>
+        </thead>
+        <tbody id="stockBody"></tbody>
+      </table>
+    </div>
+
+    <div class="footer-bar">
+      <span id="matchInfo">Showing 0 matching stocks</span>
     </div>
   </div>
 
