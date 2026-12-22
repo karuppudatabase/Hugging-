@@ -8,4 +8,4 @@ app_file: index.html
 pinned: false
 ---
 
-# NSE Live Watchlist & Telegram Alert (100% Free Static Space)
+# NSE All Stocks Live Screener
