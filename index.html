@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NSE Live Watchlist & Telegram Bot (Free)</title>
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://jsdelivr.net"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <h1>NSE Live Watchlist</h1>
+    </div>
+    <span id="countBadge">0 Stocks</span>
+  </header>
+
+  <main class="container">
+    <!-- Telegram Config (Saved locally in your browser) -->
+    <section class="card">
+      <div class="row">
+        <input type="password" id="tgTokenInput" placeholder="Telegram Bot Token (e.g. 123456:ABC...)" />
+        <input type="text" id="tgChatIdInput" placeholder="Telegram Chat ID (e.g. 987654321)" />
+        <button id="saveTgBtn" class="btn btn-primary">Save Telegram</button>
+        <button id="testTgBtn" class="btn btn-accent">Test Alert</button>
+      </div>
+    </section>
+
+    <!-- Add Stocks & Excel Controls -->
+    <section class="card">
+      <div class="row">
+        <input type="text" id="symbolInput" placeholder="Add NSE Symbol (e.g. RELIANCE, TCS, INFY, SBIN)..." />
+        <button id="addSymbolBtn" class="btn btn-primary">+ Add</button>
+        <label class="btn btn-secondary">
+          Upload Excel
+          <input type="file" id="excelUploadInput" accept=".xlsx,.xls,.csv" hidden />
+        </label>
+        <button id="exportExcelBtn" class="btn btn-secondary">Export Excel</button>
+      </div>
+
+      <div class="row">
+        <input type="text" id="searchInput" placeholder="Filter watchlist..." />
+        <button id="refreshNowBtn" class="btn btn-secondary">Refresh Prices</button>
+        <button id="scanWatchlistBtn" class="btn btn-accent">Scan & Alert Telegram</button>
+      </div>
+
+      <div class="status-bar">
+        <span id="statusText">Ready • Auto-refresh every 10s</span>
+      </div>
+    </section>
+
+    <!-- Live Watchlist Table -->
+    <section class="card table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Symbol</th>
+            <th>Live Price (₹)</th>
+            <th>Change</th>
+            <th>Change %</th>
+            <th>Day High</th>
+            <th>Day Low</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="watchlistBody"></tbody>
+      </table>
+    </section>
+
+    <!-- Activity Log -->
+    <section class="card">
+      <div class="log-head">
+        <strong>Activity & Telegram Log</strong>
+        <button id="clearLogBtn" class="btn btn-small">Clear</button>
+      </div>
+      <pre id="activityLog">Ready...</pre>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
