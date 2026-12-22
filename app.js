@@ -49,7 +49,7 @@ function getCreds() {
 }
 
 // Replace "hugging.YOUR-SUBDOMAIN.workers.dev" with your actual Cloudflare Worker domain from Overview
-const CF_WORKER_HOST = "hugging.YOUR-SUBDOMAIN.workers.dev";
+const CF_WORKER_HOST = "hugging.karuppasamyvadivelsvbt1234.workers.dev";
 
 async function fetchTextViaProxy(targetUrl) {
   const isCf = window.location.hostname.endsWith("workers.dev");
@@ -61,6 +61,7 @@ async function fetchTextViaProxy(targetUrl) {
   if (!res.ok) throw new Error("Proxy error " + res.status);
   return await res.text();
 }
+
 
 
   for (const ep of endpoints) {
