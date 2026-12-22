@@ -3,6 +3,10 @@ const ALL_NSE_CACHE_KEY = "free_all_nse_symbols_v1";
 const TG_TOKEN_KEY = "free_nse_tg_token_v1";
 const TG_CHAT_KEY = "free_nse_tg_chat_v1";
 
+// Automatically injected by GitHub Actions from your repository secrets
+const DEFAULT_TG_TOKEN = "__TELEGRAM_BOT_TOKEN__";
+const DEFAULT_TG_CHAT_ID = "__TELEGRAM_CHAT_ID__";
+
 const FALLBACK_NSE_SYMBOLS = [
   "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "BHARTIARTL", "SBIN", "INFY",
   "LICI", "ITC", "HINDUNILVR", "LT", "BAJFINANCE", "HCLTECH", "MARUTI",
@@ -38,6 +42,18 @@ function logActivity(msg) {
   activityLog.textContent = `[${ts}] ${msg}\n` + activityLog.textContent;
 }
 
+function getActiveTelegramCreds() {
+  const savedToken = (localStorage.getItem(TG_TOKEN_KEY) || "").trim();
+  const savedChat = (localStorage.getItem(TG_CHAT_KEY) || "").trim();
+  const injectedToken = DEFAULT_TG_TOKEN.startsWith("__") ? "" : DEFAULT_TG_TOKEN.trim();
+  const injectedChat = DEFAULT_TG_CHAT_ID.startsWith("__") ? "" : DEFAULT_TG_CHAT_ID.trim();
+
+  return {
+    token: savedToken || injectedToken,
+    chatId: savedChat || injectedChat
+  };
+}
+
 function updateBadges() {
   countBadge.textContent = `${watchlist.length} Watchlist • ${allNseSymbols.length} NSE Available`;
 }
@@ -62,11 +78,15 @@ function saveWatchlist() {
   renderTable();
 }
 
-// Fetch all official NSE EQ symbols (2,000+ stocks) via CORS proxy
 async function loadAllNseEquitySymbols() {
   try {
     const cached = JSON.parse(localStorage.getItem(ALL_NSE_CACHE_KEY) || "null");
-    if (cached && Array.isArray(cached.symbols) && cached.symbols.length > 500 && Date.now() - cached.time < 86400000) {
+    if (
+      cached &&
+      Array.isArray(cached.symbols) &&
+      cached.symbols.length > 500 &&
+      Date.now() - cached.time < 86400000
+    ) {
       allNseSymbols = cached.symbols;
       populateNseDatalist(allNseSymbols);
       logActivity(`Loaded ${allNseSymbols.length} NSE EQ stocks from cache.`);
@@ -74,8 +94,10 @@ async function loadAllNseEquitySymbols() {
     }
   } catch (e) {}
 
-  const nseCsvUrl = "https://" + "https://nseindia.com";
-  const proxyUrl = "https://" + "api.allorigins.win/raw?url=" + encodeURIComponent(nseCsvUrl);
+  const nseHost = ["nsearchives", "nseindia", "com"].join(".");
+  const nseCsvUrl = `https://${nseHost}/content/equities/EQUITY_L.csv`;
+  const proxyHost = ["api", "allorigins", "win"].join(".");
+  const proxyUrl = `https://${proxyHost}/raw?url=${encodeURIComponent(nseCsvUrl)}`;
 
   try {
     const res = await fetch(proxyUrl);
@@ -121,7 +143,6 @@ function renderTable() {
     return;
   }
 
-  // Render up to 300 rows at once for fast mobile scrolling; search filters all 2,000+
   const visibleRows = filtered.slice(0, 300);
 
   watchlistBody.innerHTML = visibleRows
@@ -158,8 +179,10 @@ window.removeSymbol = function (sym) {
 };
 
 async function fetchSingleQuote(sym) {
-  const yahooUrl = "https://" + "https://yahoo.com" + encodeURIComponent(sym) + ".NS?interval=1d&range=2d";
-  const proxyUrl = "https://" + "api.allorigins.win/raw?url=" + encodeURIComponent(yahooUrl);
+  const yahooHost = ["query1", "finance", "yahoo", "com"].join(".");
+  const yahooUrl = `https://${yahooHost}/v8/finance/chart/${encodeURIComponent(sym)}.NS?interval=1d&range=2d`;
+  const proxyHost = ["api", "allorigins", "win"].join(".");
+  const proxyUrl = `https://${proxyHost}/raw?url=${encodeURIComponent(yahooUrl)}`;
 
   const res = await fetch(proxyUrl);
   if (!res.ok) throw new Error("Network error");
@@ -187,7 +210,6 @@ async function refreshAllPrices() {
   if (!watchlist.length || isFetching) return;
   isFetching = true;
 
-  // Fetch visible/filtered stocks first so what you see updates immediately
   const filter = searchInput.value.trim().toUpperCase();
   const targetList = watchlist.filter(s => s.includes(filter)).slice(0, 100);
 
@@ -210,16 +232,16 @@ async function refreshAllPrices() {
 }
 
 async function sendTelegramMessage(htmlText) {
-  const token = (localStorage.getItem(TG_TOKEN_KEY) || "").trim();
-  const chatId = (localStorage.getItem(TG_CHAT_KEY) || "").trim();
+  const { token, chatId } = getActiveTelegramCreds();
 
   if (!token || !chatId) {
-    logActivity("Enter and save your Telegram Bot Token & Chat ID first.");
+    logActivity("Enter and save your Telegram Bot Token & Chat ID first (or add GitHub Secrets).");
     return false;
   }
 
   try {
-    const tgApi = "https://" + "api.telegram.org/bot" + token + "/sendMessage";
+    const tgHost = ["api", "telegram", "org"].join(".");
+    const tgApi = `https://${tgHost}/bot${token}/sendMessage`;
     const res = await fetch(tgApi, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -354,8 +376,9 @@ document.getElementById("clearLogBtn").onclick = () => {
 };
 
 // Initialize
-tgTokenInput.value = localStorage.getItem(TG_TOKEN_KEY) || "";
-tgChatIdInput.value = localStorage.getItem(TG_CHAT_KEY) || "";
+const initialCreds = getActiveTelegramCreds();
+tgTokenInput.value = initialCreds.token;
+tgChatIdInput.value = initialCreds.chatId;
 saveWatchlist();
 loadAllNseEquitySymbols();
 refreshAllPrices();
