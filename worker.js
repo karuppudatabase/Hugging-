@@ -576,72 +576,75 @@ async function runBackgroundCronScan(env) {
   };
 }
 
-export default {
-  fetch: async (request, env) => {
-    const reqUrl = new URL(request.url);
-    if (request.method === "OPTIONS") {
-      return new Response(null, { headers: CORS_HEADERS });
-    }
-
-    if (reqUrl.pathname === "/api/symbols") {
-      try {
-        const symbols = await getNseSymbolsList();
-        return new Response(JSON.stringify({ symbols, error: null }), {
-          headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-        });
-      } catch (err) {
-        return new Response(JSON.stringify({ symbols: [], error: String(err.message || err) }), {
-          headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-        });
-      }
-    }
-
-    if (reqUrl.pathname === "/api/quotes") {
-      try {
-        const raw = reqUrl.searchParams.get("syms") || "";
-        const syms = raw.split(",").map(s => s.trim().toUpperCase()).filter(Boolean).slice(0, 50);
-        const result = await fetchYahooBulk(syms);
-        return new Response(JSON.stringify(result), {
-          headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-        });
-      } catch (err) {
-        return new Response(JSON.stringify({ quotes: [], errors: [String(err.message || err)] }), {
-          headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-        });
-      }
-    }
-
-    if (reqUrl.pathname === "/api/analyze-3gate") {
-      const sym = (reqUrl.searchParams.get("sym") || "").trim().toUpperCase();
-      if (!sym) return new Response(JSON.stringify({ error: "Missing sym" }), { status: 400, headers: CORS_HEADERS });
-      const analysis = await analyzeFull3Gate(sym);
-      return new Response(JSON.stringify(analysis), {
-        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-      });
-    }
-
-    if (reqUrl.pathname === "/api/test-cron") {
-      const summary = await runBackgroundCronScan(env);
-      return new Response(JSON.stringify(summary), {
-        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-      });
-    }
-
-    if (reqUrl.pathname === "/api/proxy") {
-      const targetUrl = reqUrl.searchParams.get("url");
-      if (!targetUrl) return new Response("Missing url", { status: 400 });
-      const res = await fetch(targetUrl, { headers: HEADERS });
-      return new Response(await res.arrayBuffer(), {
-        status: res.status,
-        headers: { ...CORS_HEADERS, "Content-Type": res.headers.get("Content-Type") || "text/plain" }
-      });
-    }
-
-    if (env && env.ASSETS) return env.ASSETS.fetch(request);
-    return new Response("Not Found", { status: 404 });
-  },
-
-  scheduled: async (event, env, ctx) => {
-    ctx.waitUntil(runBackgroundCronScan(env));
+async function handleFetch(request, env) {
+  const reqUrl = new URL(request.url);
+  if (request.method === "OPTIONS") {
+    return new Response(null, { headers: CORS_HEADERS });
   }
+
+  if (reqUrl.pathname === "/api/symbols") {
+    try {
+      const symbols = await getNseSymbolsList();
+      return new Response(JSON.stringify({ symbols, error: null }), {
+        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+      });
+    } catch (err) {
+      return new Response(JSON.stringify({ symbols: [], error: String(err.message || err) }), {
+        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+      });
+    }
+  }
+
+  if (reqUrl.pathname === "/api/quotes") {
+    try {
+      const raw = reqUrl.searchParams.get("syms") || "";
+      const syms = raw.split(",").map(s => s.trim().toUpperCase()).filter(Boolean).slice(0, 50);
+      const result = await fetchYahooBulk(syms);
+      return new Response(JSON.stringify(result), {
+        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+      });
+    } catch (err) {
+      return new Response(JSON.stringify({ quotes: [], errors: [String(err.message || err)] }), {
+        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+      });
+    }
+  }
+
+  if (reqUrl.pathname === "/api/analyze-3gate") {
+    const sym = (reqUrl.searchParams.get("sym") || "").trim().toUpperCase();
+    if (!sym) return new Response(JSON.stringify({ error: "Missing sym" }), { status: 400, headers: CORS_HEADERS });
+    const analysis = await analyzeFull3Gate(sym);
+    return new Response(JSON.stringify(analysis), {
+      headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+    });
+  }
+
+  if (reqUrl.pathname === "/api/test-cron") {
+    const summary = await runBackgroundCronScan(env);
+    return new Response(JSON.stringify(summary), {
+      headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+    });
+  }
+
+  if (reqUrl.pathname === "/api/proxy") {
+    const targetUrl = reqUrl.searchParams.get("url");
+    if (!targetUrl) return new Response("Missing url", { status: 400 });
+    const res = await fetch(targetUrl, { headers: HEADERS });
+    return new Response(await res.arrayBuffer(), {
+      status: res.status,
+      headers: { ...CORS_HEADERS, "Content-Type": res.headers.get("Content-Type") || "text/plain" }
+    });
+  }
+
+  if (env && env.ASSETS) return env.ASSETS.fetch(request);
+  return new Response("Not Found", { status: 404 });
+}
+
+async function handleScheduled(event, env, ctx) {
+  ctx.waitUntil(runBackgroundCronScan(env));
+}
+
+export default {
+  fetch: handleFetch,
+  scheduled: handleScheduled
 };
