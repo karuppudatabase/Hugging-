@@ -198,6 +198,8 @@ async function checkGate1News(sym) {
   const matched = [];
   const seen = new Set();
   const channels = new Set();
+  const escapedSym = sym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const symRegex = new RegExp(`(?:^|[^A-Z0-9])${escapedSym}(?:$|[^A-Z0-9])`);
 
   for (const q of queries) {
     if (matched.length >= 3) break;
@@ -210,9 +212,13 @@ async function checkGate1News(sym) {
 
       for (const block of itemBlocks) {
         if (matched.length >= 3) break;
-        const titleRaw = (block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || "").replace(/<!\[CDATA\[|\]\]>/g, "").trim();
-        const linkRaw = (block.match(/<link>([\s\S]*?)<\/link>/)?.[1] || "").trim();
-        const pubRaw = (block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] || "").trim();
+        const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/);
+        const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/);
+        const pubMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
+
+        const titleRaw = (titleMatch ? titleMatch[1] : "").replace(/<!\[CDATA\[|\]\]>/g, "").trim();
+        const linkRaw = (linkMatch ? linkMatch[1] : "").trim();
+        const pubRaw = (pubMatch ? pubMatch[1] : "").trim();
         if (!titleRaw || !pubRaw) continue;
 
         const pubDate = new Date(pubRaw);
@@ -230,7 +236,6 @@ async function checkGate1News(sym) {
         }
 
         const upper = headline.toUpperCase();
-        const symRegex = new RegExp(`(?<![A-Z0-9])${sym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Z0-9])`);
         if (!symRegex.test(upper)) continue;
         if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
         if (!GOOD_NEWS_KEYWORDS.some(g => upper.includes(g))) continue;
@@ -240,7 +245,7 @@ async function checkGate1News(sym) {
         seen.add(key);
         channels.add(channel);
 
-                matched.push({
+        matched.push({
           dayTag: pubDay === todayStr ? "TODAY" : "YESTERDAY",
           channel,
           headline,
@@ -478,7 +483,7 @@ function buildTelegramHtml(a, alertNum) {
     `  📊 <b>Current Stock State (Display Only):</b>`,
     `    ${dhdInd} Day High Dist: ${diffPct}% (₹${diffRs})`,
     `    ${vwapInd} VWAP State: ${vwapState} (₹${fmt(a.vwap)} | ${vwapDiff >= 0 ? "+" : ""}${vwapDiff.toFixed(2)}%)`,
-        `    ${volInd} Volume Flow: ${a.buyPct}% Buy / ${a.sellPct}% Sell (Turnover: ₹${a.turnoverCr} Cr)`,
+    `    ${volInd} Volume Flow: ${a.buyPct}% Buy / ${a.sellPct}% Sell (Turnover: ₹${a.turnoverCr} Cr)`,
     `    ${rvolInd} Relative Vol: ${a.rvol}x vs Prior Avg`,
     `    ${dmaInd} DMA State: ${dmaStatus} (50D: ₹${fmt(a.dma50)} | 200D: ₹${fmt(a.dma200)})`,
     `    🟡 14D RSI: ${a.rsi14 ?? "N/A"}`,
@@ -638,4 +643,3 @@ export default {
     ctx.waitUntil(runBackgroundCronScan(env));
   }
 };
-
