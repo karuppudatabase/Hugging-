@@ -1,7 +1,5 @@
 const DEFAULT_TG_TOKEN = "__TELEGRAM_BOT_TOKEN__";
 const DEFAULT_TG_CHAT_ID = "__TELEGRAM_CHAT_ID__";
-const TG_TOKEN_KEY = "nse_screener_tg_token";
-const TG_CHAT_KEY = "nse_screener_tg_chat";
 const SYM_CACHE_KEY = "nse_screener_symbols_cache_v1";
 
 const SEED_SYMBOLS = [
@@ -42,18 +40,16 @@ const countHighEl = document.getElementById("countHigh");
 const countLowEl = document.getElementById("countLow");
 
 function getCreds() {
-  const t = (localStorage.getItem(TG_TOKEN_KEY) || "").trim();
-  const c = (localStorage.getItem(TG_CHAT_KEY) || "").trim();
   return {
-    token: t || (DEFAULT_TG_TOKEN.startsWith("__") ? "" : DEFAULT_TG_TOKEN),
-    chatId: c || (DEFAULT_TG_CHAT_ID.startsWith("__") ? "" : DEFAULT_TG_CHAT_ID)
+    token: DEFAULT_TG_TOKEN.startsWith("__") ? "" : DEFAULT_TG_TOKEN.trim(),
+    chatId: DEFAULT_TG_CHAT_ID.startsWith("__") ? "" : DEFAULT_TG_CHAT_ID.trim()
   };
 }
 
 async function sendTelegram(htmlText) {
   const { token, chatId } = getCreds();
   if (!token || !chatId) {
-    alert("Set your Telegram Bot Token & Chat ID in Telegram Setup first.");
+    alert("Telegram secrets not injected. Check TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID in GitHub Secrets.");
     return false;
   }
   const host = ["api", "telegram", "org"].join(".");
@@ -237,7 +233,6 @@ async function scanNextBatch(batchSize = 25) {
   isScanning = false;
 }
 
-// Price Range Pills
 document.querySelectorAll(".pill").forEach(btn => {
   btn.onclick = () => {
     document.querySelectorAll(".pill").forEach(b => b.classList.remove("active"));
@@ -263,7 +258,6 @@ function applyCustomRange() {
 minPriceInput.oninput = applyCustomRange;
 maxPriceInput.oninput = applyCustomRange;
 
-// Direction Pills
 document.querySelectorAll(".dir-btn").forEach(btn => {
   btn.onclick = () => {
     document.querySelectorAll(".dir-btn").forEach(b => b.classList.remove("active"));
@@ -273,7 +267,6 @@ document.querySelectorAll(".dir-btn").forEach(btn => {
   };
 });
 
-// Column Sorting
 document.querySelectorAll("th[data-sort]").forEach(th => {
   th.onclick = () => {
     const col = th.dataset.sort;
@@ -299,25 +292,12 @@ document.getElementById("exportBtn").onclick = () => {
     "High - Curr": Number(s.highCurr.toFixed(2)),
     "Curr - Low": Number(s.currLow.toFixed(2))
   }));
-  const ws = XLSX.utils.json_to_sheet(rows);
+    const ws = XLSX.utils.json_to_sheet(rows);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, "NSE Screener");
   XLSX.writeFile(wb, "NSE_Live_Screener.xlsx");
 };
 
-// Telegram Setup & Alert
-document.getElementById("tgConfigToggle").onclick = () => {
-  document.getElementById("tgConfigBox").classList.toggle("hidden");
-};
-document.getElementById("saveTgBtn").onclick = () => {
-  localStorage.setItem(TG_TOKEN_KEY, document.getElementById("tgTokenInput").value.trim());
-  localStorage.setItem(TG_CHAT_KEY, document.getElementById("tgChatIdInput").value.trim());
-  alert("Telegram settings saved!");
-};
-document.getElementById("testTgBtn").onclick = async () => {
-  const ok = await sendTelegram("✅ <b>Test Alert:</b> NSE Live Screener connected!");
-  alert(ok ? "Telegram test sent!" : "Failed to send Telegram alert.");
-};
 document.getElementById("sendTgBtn").onclick = async () => {
   const movers = Object.values(stockMap).filter(s => Math.abs(s.pct) >= 5 && Math.abs(s.pct) <= 7);
   const list = movers.length ? movers : Object.values(stockMap).slice(0, 15);
@@ -329,7 +309,6 @@ document.getElementById("sendTgBtn").onclick = async () => {
   alert(ok ? "Alert sent to Telegram!" : "Failed to send alert.");
 };
 
-// News Modal
 document.getElementById("openNewsBtn").onclick = async () => {
   const modal = document.getElementById("newsModal");
   const newsList = document.getElementById("newsList");
@@ -359,15 +338,12 @@ document.getElementById("openNewsBtn").onclick = async () => {
     newsList.innerHTML = "Could not load news feed right now.";
   }
 };
+
 document.getElementById("closeNewsBtn").onclick = () => {
   document.getElementById("newsModal").classList.add("hidden");
 };
 
-// Start
 (async () => {
-  const creds = getCreds();
-  document.getElementById("tgTokenInput").value = creds.token;
-  document.getElementById("tgChatIdInput").value = creds.chatId;
   await loadAllNseSymbols();
   await scanNextBatch(30);
   setInterval(() => scanNextBatch(25), 60000);
