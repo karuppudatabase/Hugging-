@@ -52,15 +52,19 @@ function formatDateDmy(tsSec) {
 }
 
 function formatIstFull(dateObj) {
-  return dateObj.toLocaleString("en-IN", {
-    timeZone: "Asia/Kolkata",
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: true
-  }).replace(",", "") + " IST";
+  return (
+    dateObj
+      .toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true
+      })
+      .replace(",", "") + " IST"
+  );
 }
 
 function calcWilderRsi(closes, period = 14) {
@@ -84,6 +88,22 @@ function calcWilderRsi(closes, period = 14) {
   if (avgLoss === 0) return 100.0;
   const rs = avgGain / avgLoss;
   return Number((100 - 100 / (1 + rs)).toFixed(1));
+}
+
+async function getNseSymbolsList() {
+  const nseHost = ["nsearchives", "nseindia", "com"].join(".");
+  const csvUrl = `https://${nseHost}/content/equities/EQUITY_L.csv`;
+  const res = await fetch(csvUrl, { headers: { ...HEADERS, Referer: "https://nseindia.com" } });
+  const text = await res.text();
+  const lines = text.split(/\r?\n/);
+  const symbols = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split(",");
+    const sym = (cols[0] || "").trim().toUpperCase();
+    const ser = (cols[2] || "").trim().toUpperCase();
+    if (sym && ser === "EQ") symbols.push(sym);
+  }
+  return [...new Set(symbols)].sort();
 }
 
 async function fetchYahooChartSingle(sym, range = "2d", interval = "1d") {
@@ -125,8 +145,7 @@ async function fetchYahooBulk(syms) {
             high,
             low,
             highCurr: Math.max(0, high - price),
-            currLow: Math.max(0, price - low),
-            mcap: Number(item.marketCap || 0)
+            currLow: Math.max(0, price - low)
           });
         }
         if (quotes.length > 0) return { quotes, errors: [] };
@@ -158,8 +177,7 @@ async function fetchYahooBulk(syms) {
         high,
         low,
         highCurr: Math.max(0, high - price),
-        currLow: Math.max(0, price - low),
-        mcap: 0
+        currLow: Math.max(0, price - low)
       };
     })
   );
@@ -222,9 +240,13 @@ async function checkGate1News(sym) {
         seen.add(key);
         channels.add(channel);
 
-        const dayTag = pubDay === todayStr ? "TODAY" : "YESTERDAY";
-        const tsIst = formatIstFull(pubDate);
-        matched.push({ dayTag, channel, headline, link: linkRaw, tsIst });
+                matched.push({
+          dayTag: pubDay === todayStr ? "TODAY" : "YESTERDAY",
+          channel,
+          headline,
+          link: linkRaw,
+          tsIst: formatIstFull(pubDate)
+        });
       }
     } catch (e) {}
   }
@@ -233,7 +255,6 @@ async function checkGate1News(sym) {
 }
 
 async function analyzeFull3Gate(sym) {
-  // Fetch max daily history + 1m intraday + Nifty 50 + Gate 1 news in parallel
   const [maxChart, intraChart, niftyChart, gate1] = await Promise.all([
     fetchYahooChartSingle(sym, "max", "1d"),
     fetchYahooChartSingle(sym, "2d", "1m"),
@@ -241,7 +262,7 @@ async function analyzeFull3Gate(sym) {
     checkGate1News(sym)
   ]);
 
-    if (!maxChart) return { passed: false, reason: "No history" };
+  if (!maxChart) return { passed: false, reason: "No history" };
 
   const meta = maxChart.meta || {};
   const ts = maxChart.timestamp || [];
@@ -271,7 +292,6 @@ async function analyzeFull3Gate(sym) {
   const prevClose = Number(meta.chartPreviousClose || meta.previousClose || valid[valid.length - 2].c);
   const pctToday = prevClose > 0 ? Number((((currentPrice - prevClose) / prevClose) * 100).toFixed(2)) : 0;
 
-  // Listing -> Peak -> Post-High Low
   const listPrice = Number(valid[0].o.toFixed(2));
   const listDate = formatDateDmy(valid[0].t);
 
@@ -304,14 +324,11 @@ async function analyzeFull3Gate(sym) {
   const fallPct = peakHigh > 0 ? Number(((dropRs / peakHigh) * 100).toFixed(2)) : 0;
   const recoveryPct = postHighLow > 0 ? Number((((currentPrice - postHighLow) / postHighLow) * 100).toFixed(1)) : 0;
 
-  // Gate 2: 60% to 90% low from ATH | Gate 3: 0% to 20% recovery from post-high low
   const gate2Pass = fallPct >= 60.0 && fallPct <= 90.0;
   const gate3Pass = recoveryPct >= 0.0 && recoveryPct <= 20.0;
 
-  // Intraday VWAP & Buy/Sell Volume Flow
-  let dayHigh = Number(meta.regularMarketDayHigh || valid[valid.length - 1].h);
+  let dayHigh = Math.max(Number(meta.regularMarketDayHigh || valid[valid.length - 1].h), currentPrice);
   let dayLow = Number(meta.regularMarketDayLow || valid[valid.length - 1].l);
-  dayHigh = Math.max(dayHigh, currentPrice);
   dayLow = dayLow > 0 ? Math.min(dayLow, currentPrice) : currentPrice;
 
   let vwap = currentPrice;
@@ -355,7 +372,6 @@ async function analyzeFull3Gate(sym) {
   const sellPct = 100 - buyPct;
   const turnoverCr = Number((buyValCr + sellValCr).toFixed(2));
 
-  // 20D Avg Vol, 50/200 DMA, 14D RSI, 52W Range
   const recent20 = valid.slice(-21, -1);
   const avg20Vol = recent20.length ? recent20.reduce((a, b) => a + b.v, 0) / recent20.length : 0;
   const rvol = avg20Vol > 0 ? Number(((totVol || valid[valid.length - 1].v) / avg20Vol).toFixed(1)) : 1.0;
@@ -370,7 +386,6 @@ async function analyzeFull3Gate(sym) {
   const low52w = Number(Math.min(...hist1y.map(x => x.l), currentPrice).toFixed(2));
   const dist52w = high52w > 0 ? Number((((currentPrice - high52w) / high52w) * 100).toFixed(1)) : 0;
 
-  // Nifty 50 Regime
   let niftyBanner = "🟡 Nifty 50: Neutral";
   if (niftyChart?.meta?.regularMarketPrice) {
     const np = Number(niftyChart.meta.regularMarketPrice);
@@ -418,11 +433,141 @@ async function analyzeFull3Gate(sym) {
     niftyBanner
   };
 }
-  async scheduled(event, env, ctx) {
-    // Runs automatically every 1 minute on Cloudflare's servers 24/7
-    const minuteIndex = Math.floor(Date.now() / 60000);
-    // Fetches a rotating slice of NSE symbols, checks 3-Gate rules, and sends Telegram alerts using env.TELEGRAM_BOT_TOKEN & env.TELEGRAM_CHAT_ID
+
+function buildTelegramHtml(a, alertNum) {
+  const fmt = n => Number(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const liveInd = a.pctToday >= 0 ? "🟢" : "🔴";
+  const pctSign = a.pctToday >= 0 ? "+" : "";
+  const nseHost = ["www", "nseindia", "com"].join(".");
+  const nseLink = `https://${nseHost}/get-quotes/equity?symbol=${encodeURIComponent(a.symbol)}`;
+
+  const newsLines = a.gate1.items
+    .map(it => {
+      const safeTitle = it.headline.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const link = it.link?.startsWith("http") ? it.link : nseLink;
+      return `    🟢 [<b>${it.dayTag} | ${it.channel}</b>] <a href="${link}">${safeTitle}</a> [${it.tsIst}]`;
+    })
+    .join("\n");
+
+  const diffRs = Number((a.currentPrice - a.dayHigh).toFixed(2));
+  const diffPct = a.dayHigh > 0 ? Number((((a.currentPrice - a.dayHigh) / a.dayHigh) * 100).toFixed(2)) : 0;
+  const dhdInd = Math.abs(diffPct) <= 1.5 ? "🟢" : Math.abs(diffPct) <= 4.0 ? "🟡" : "🔴";
+  const vwapDiff = a.vwap > 0 ? Number((((a.currentPrice - a.vwap) / a.vwap) * 100).toFixed(2)) : 0;
+  const vwapState = a.currentPrice >= a.vwap ? "Above VWAP" : "Below VWAP";
+  const vwapInd = a.currentPrice > a.vwap ? "🟢" : a.currentPrice === a.vwap ? "🟡" : "🔴";
+  const volInd = a.buyPct >= 60 ? "🟢" : a.buyPct >= 45 ? "🟡" : "🔴";
+  const rvolInd = a.rvol >= 1.5 ? "🟢" : a.rvol >= 0.8 ? "🟡" : "🔴";
+  const dmaStatus = a.currentPrice > a.dma50 && a.currentPrice > a.dma200 ? "Above 50 & 200 DMA" : "Below 50/200 DMA";
+  const dmaInd = dmaStatus.startsWith("Above") ? "🟢" : "🔴";
+  const w52Ind = Math.abs(a.dist52w) <= 15 ? "🟢" : Math.abs(a.dist52w) <= 40 ? "🟡" : "🔴";
+
+  return [
+    `📉 <b>Alert #${alertNum} Today (${a.gate1.channels.length}/42 News Channels)</b> | ${a.niftyBanner}`,
+    ``,
+    `🔻 <b>[-${a.fallPct}% Low]</b> | ${liveInd} <b>Live Price: ₹${fmt(a.currentPrice)}</b> (${pctSign}${a.pctToday.toFixed(2)}% today) [24/7 Live Feed]`,
+    `• <b>${a.symbol}</b> (${pctSign}${a.pctToday.toFixed(2)}% today) | Live: ₹${fmt(a.currentPrice)}`,
+    `  ✅ <b>Gate 1 Pass (Event / Good News - ${a.gate1.channels.length} Channel(s) - Today &amp; Yesterday):</b>`,
+    newsLines,
+    `    🔗 <a href="${nseLink}">NSE Live Quote</a>`,
+    `  ✅ <b>Gate 2 Pass (Peak → Post-High Low):</b> ₹${fmt(a.peakHigh)} → ₹${fmt(a.postHighLow)} (${a.lowDate}) [<b>-${a.fallPct}%</b> | -₹${fmt(a.dropRs)}]`,
+    `  🏛️ <b>Listing → Peak:</b> ₹${fmt(a.listPrice)} (${a.listDate}) → ₹${fmt(a.peakHigh)} (${a.peakDate}) [+${a.riseFromListPct}%]`,
+    `  ✅ <b>Gate 3 Pass (0% to +20% Low → Current):</b> ₹${fmt(a.currentPrice)} (<b>+${a.recoveryPct}%</b> from post-high low)`,
+    `  🟢 Today High: ₹${a.dayHigh.toFixed(1)} | 🔴 LOW Today Low: ₹${a.dayLow.toFixed(1)}`,
+    `  🟢 HIGH Buy Vol: ${a.greenVol.toLocaleString("en-IN")} (${a.buyPct}%) | Val: ₹${a.buyValCr} Cr`,
+    `  🔴 LOW Sell Vol: ${a.redVol.toLocaleString("en-IN")} (${a.sellPct}%) | Val: ₹${a.sellValCr} Cr`,
+    `  📊 <b>Current Stock State (Display Only):</b>`,
+    `    ${dhdInd} Day High Dist: ${diffPct}% (₹${diffRs})`,
+    `    ${vwapInd} VWAP State: ${vwapState} (₹${fmt(a.vwap)} | ${vwapDiff >= 0 ? "+" : ""}${vwapDiff.toFixed(2)}%)`,
+        `    ${volInd} Volume Flow: ${a.buyPct}% Buy / ${a.sellPct}% Sell (Turnover: ₹${a.turnoverCr} Cr)`,
+    `    ${rvolInd} Relative Vol: ${a.rvol}x vs Prior Avg`,
+    `    ${dmaInd} DMA State: ${dmaStatus} (50D: ₹${fmt(a.dma50)} | 200D: ₹${fmt(a.dma200)})`,
+    `    🟡 14D RSI: ${a.rsi14 ?? "N/A"}`,
+    `    ${w52Ind} 52W Range: ₹${a.low52w.toFixed(2)} – ₹${a.high52w.toFixed(1)} (${a.dist52w}% from 52W High)`
+  ].join("\n");
+}
+
+async function callTelegram(token, method, payload) {
+  const host = ["api", "telegram", "org"].join(".");
+  const res = await fetch(`https://${host}/bot${token}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  const json = await res.json();
+  return json.ok ? json.result : null;
+}
+
+async function runBackgroundCronScan(env) {
+  const token = (env?.TELEGRAM_BOT_TOKEN || "").trim();
+  const chatId = (env?.TELEGRAM_CHAT_ID || "").trim();
+  if (!token || !chatId) {
+    console.log("[CRON] Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID secret in Cloudflare");
+    return { status: "skipped", reason: "Missing Cloudflare Telegram secrets" };
   }
+
+  const allSyms = await getNseSymbolsList();
+  if (!allSyms.length) return { status: "error", reason: "Empty NSE symbol list" };
+
+  const sliceSize = 150;
+  const totalSlices = Math.ceil(allSyms.length / sliceSize);
+  const minuteIdx = Math.floor(Date.now() / 60000);
+  const sliceIdx = minuteIdx % totalSlices;
+  const sliceSyms = allSyms.slice(sliceIdx * sliceSize, (sliceIdx + 1) * sliceSize);
+
+  const movers = [];
+  for (let i = 0; i < sliceSyms.length; i += 50) {
+    const bulk = await fetchYahooBulk(sliceSyms.slice(i, i + 50));
+    for (const q of (bulk.quotes || [])) {
+      if (Math.abs(q.pct) >= 0.5) movers.push(q.symbol);
+    }
+  }
+
+  const todayStr = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+  const chatInfo = await callTelegram(token, "getChat", { chat_id: chatId });
+  const pinned = chatInfo?.pinned_message || {};
+  const pinnedText = pinned.text || "";
+  const pinnedId = pinnedText.includes("ALERTED_") ? pinned.message_id : null;
+  let alerted = [];
+  if (pinnedText.includes(`ALERTED_${todayStr}:`)) {
+    const raw = pinnedText.split(`ALERTED_${todayStr}:`)[1].trim();
+    if (raw && raw !== "None") {
+      alerted = raw.split(",").map(s => s.trim().toUpperCase()).filter(Boolean);
+    }
+  }
+
+  const sentSymbols = [];
+  for (const sym of movers.slice(0, 12)) {
+    if (alerted.includes(sym)) continue;
+    const analysis = await analyzeFull3Gate(sym);
+    if (analysis?.passed) {
+      alerted.push(sym);
+      sentSymbols.push(sym);
+      const tracker = `📋 ALERTED_${todayStr}: ${alerted.join(", ")}`.slice(0, 4096);
+      if (pinnedId) {
+        await callTelegram(token, "editMessageText", { chat_id: chatId, message_id: pinnedId, text: tracker });
+      } else {
+        const s = await callTelegram(token, "sendMessage", { chat_id: chatId, text: tracker, disable_notification: true });
+        if (s?.message_id) {
+          await callTelegram(token, "pinChatMessage", { chat_id: chatId, message_id: s.message_id, disable_notification: true });
+        }
+      }
+      await callTelegram(token, "sendMessage", {
+        chat_id: chatId,
+        text: buildTelegramHtml(analysis, alerted.length).slice(0, 4096),
+        parse_mode: "HTML",
+        disable_web_page_preview: true
+      });
+    }
+  }
+
+  console.log(`[CRON] Slice ${sliceIdx + 1}/${totalSlices} (${sliceSyms.length} syms), movers=${movers.length}, alerted=${sentSymbols.length}`);
+  return {
+    status: "ok",
+    slice: `${sliceIdx + 1}/${totalSlices}`,
+    movers_checked: Math.min(movers.length, 12),
+    alerts_sent: sentSymbols
+  };
+}
 
 export default {
   async fetch(request, env) {
@@ -433,19 +578,8 @@ export default {
 
     if (reqUrl.pathname === "/api/symbols") {
       try {
-        const nseHost = ["nsearchives", "nseindia", "com"].join(".");
-        const csvUrl = `https://${nseHost}/content/equities/EQUITY_L.csv`;
-        const res = await fetch(csvUrl, { headers: { ...HEADERS, Referer: "https://nseindia.com" } });
-        const text = await res.text();
-        const lines = text.split(/\r?\n/);
-        const symbols = [];
-        for (let i = 1; i < lines.length; i++) {
-          const cols = lines[i].split(",");
-          const sym = (cols[0] || "").trim().toUpperCase();
-          const ser = (cols[2] || "").trim().toUpperCase();
-          if (sym && ser === "EQ") symbols.push(sym);
-        }
-        return new Response(JSON.stringify({ symbols: [...new Set(symbols)].sort(), error: null }), {
+        const symbols = await getNseSymbolsList();
+        return new Response(JSON.stringify({ symbols, error: null }), {
           headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
         });
       } catch (err) {
@@ -479,6 +613,13 @@ export default {
       });
     }
 
+    if (reqUrl.pathname === "/api/test-cron") {
+      const summary = await runBackgroundCronScan(env);
+      return new Response(JSON.stringify(summary), {
+        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+      });
+    }
+
     if (reqUrl.pathname === "/api/proxy") {
       const targetUrl = reqUrl.searchParams.get("url");
       if (!targetUrl) return new Response("Missing url", { status: 400 });
@@ -491,7 +632,10 @@ export default {
 
     if (env && env.ASSETS) return env.ASSETS.fetch(request);
     return new Response("Not Found", { status: 404 });
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runBackgroundCronScan(env));
   }
 };
-
 
