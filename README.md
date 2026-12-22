@@ -1,10 +1,11 @@
 ---
 title: Hugging1
-emoji: 🚀
+emoji: 📈
 colorFrom: blue
-colorTo: purple
+colorTo: green
 sdk: static
+app_file: index.html
 pinned: false
 ---
 
-# Hugging1
+# NSE Live Watchlist & Telegram Alert (100% Free Static Space)
