@@ -36,6 +36,7 @@
       <div class="sub-toolbar">
         <button id="openNewsBtn" class="btn btn-light">📰 Open News</button>
         <button id="sendTgBtn" class="btn btn-light">✈️ Send 5%–7% Alert</button>
+        <button id="toggleLogsBtn" class="btn btn-light">📋 Logs (<span id="logCount">0</span>)</button>
       </div>
 
       <!-- Price Range Filter Box -->
@@ -79,6 +80,15 @@
 
       <div class="footer-note">
         Showing <span id="matchingCount">0</span> matching stocks • Next batch starts at #<span id="nextStartNum">31</span>
+      </div>
+
+      <!-- Collapsible Live Log Box -->
+      <div id="logPanel" class="log-panel hidden">
+        <div class="log-head">
+          <strong>Live Activity & TypeError Logs</strong>
+          <button id="clearLogsBtn" class="btn btn-light" style="padding:4px 8px;font-size:0.75rem;">Clear</button>
+        </div>
+        <pre id="logOutput" class="log-output">Logs initialized...</pre>
       </div>
     </section>
   </main>
