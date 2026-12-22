@@ -2,6 +2,7 @@ const DEFAULT_TG_TOKEN = "__TELEGRAM_BOT_TOKEN__";
 const DEFAULT_TG_CHAT_ID = "__TELEGRAM_CHAT_ID__";
 const CF_WORKER_HOST = "hugging.karuppasamyvadivelsvbt1234.workers.dev";
 const SYM_CACHE_KEY = "nse_screener_all_symbols_v6";
+const QUOTES_CACHE_KEY = "nse_screener_quotes_cache_v1";
 
 const logList = [];
 function appLog(msg, level = "INFO") {
@@ -52,6 +53,11 @@ const SEED_SYMBOLS = [
 
 let allSymbols = [...SEED_SYMBOLS];
 let stockMap = {};
+try {
+  const savedQuotes = JSON.parse(localStorage.getItem(QUOTES_CACHE_KEY) || "null");
+  if (savedQuotes && typeof savedQuotes === "object") stockMap = savedQuotes;
+} catch (e) {}
+
 let batchCursor = 0;
 let isScanning = false;
 
@@ -191,6 +197,7 @@ function renderTable() {
   });
 
   if (matchingCountEl) matchingCountEl.textContent = finalRows.length;
+  if (loadedCountEl) loadedCountEl.textContent = Object.keys(stockMap).length;
 
   if (!finalRows.length) {
     screenerBody.innerHTML = `<tr><td colspan="5" class="empty-row">Waiting for live stock quotes...</td></tr>`;
@@ -214,63 +221,65 @@ function renderTable() {
     .join("");
 }
 
-async function scanNextBatch(batchSize = 30) {
+async function scanNextBatch(batchSize = 500) {
   if (isScanning) return;
   isScanning = true;
 
   try {
-    const startNum = (batchCursor % allSymbols.length) + 1;
-    const endNum = Math.min(startNum + batchSize - 1, allSymbols.length);
-    const nextNum = (endNum % allSymbols.length) + 1;
+    const total = allSymbols.length;
+    const startNum = (batchCursor % total) + 1;
+    const endNum = Math.min(startNum + batchSize - 1, total);
+    const nextNum = (endNum % total) + 1;
     if (nextStartNumEl) nextStartNumEl.textContent = nextNum;
 
     const batch = [];
     for (let i = 0; i < batchSize; i++) {
-      batch.push(allSymbols[batchCursor % allSymbols.length]);
+      batch.push(allSymbols[batchCursor % total]);
       batchCursor++;
     }
 
+    const chunks = [];
+    for (let i = 0; i < batch.length; i += 50) {
+      chunks.push(batch.slice(i, i + 50));
+    }
+
     let completed = 0;
-    for (let i = 0; i < batch.length; i += 10) {
-      const chunk = batch.slice(i, i + 10);
-      const curEnd = Math.min(startNum + i + chunk.length - 1, endNum);
-      moverBannerEl.textContent = `⏳ Fetching current ${startNum}–${curEnd} (${completed}/${batch.length} done) • Next batch: #${nextNum}...`;
+    for (let c = 0; c < chunks.length; c += 2) {
+      const pair = chunks.slice(c, c + 2);
+      const curEnd = Math.min(startNum + completed + pair.flat().length - 1, endNum);
+      moverBannerEl.textContent = `⚡ Scanning ${startNum}–${curEnd} (${completed}/${batch.length} done) • Next 500 at #${nextNum}...`;
 
-      try {
-        const payload = await safeFetchJson(
-          `${getApiBase()}/api/quotes?syms=${encodeURIComponent(chunk.join(","))}`
-        );
-        const items = Array.isArray(payload) ? payload : payload?.quotes || [];
-        const errs = payload?.errors || [];
+      await Promise.all(
+        pair.map(async chunk => {
+          try {
+            const payload = await safeFetchJson(
+              `${getApiBase()}/api/quotes?syms=${encodeURIComponent(chunk.join(","))}`
+            );
+            const items = Array.isArray(payload) ? payload : payload?.quotes || [];
+            items.forEach(item => {
+              if (item && item.symbol) stockMap[item.symbol] = item;
+            });
+          } catch (err) {
+            appLog(`50-stock chunk error: ${err.message}`, "ERROR");
+          }
+          completed += chunk.length;
+        })
+      );
 
-        items.forEach(item => {
-          if (item && item.symbol) stockMap[item.symbol] = item;
-        });
-
-        appLog(`Chunk ${startNum + i}–${curEnd}: loaded ${items.length}/${chunk.length} quotes`);
-        if (errs.length > 0) {
-          appLog(`Chunk errors (${errs.length}): ${errs.slice(0, 3).join(" | ")}`, "ERROR");
-        }
-      } catch (err) {
-        appLog(`Chunk fetch error: ${err.name} - ${err.message}`, "ERROR");
-      }
-
-      completed += chunk.length;
-      if (loadedCountEl) loadedCountEl.textContent = Object.keys(stockMap).length;
       renderTable();
     }
 
+        try {
+      localStorage.setItem(QUOTES_CACHE_KEY, JSON.stringify(stockMap));
+    } catch (e) {}
+
+    appLog(`Completed 500-stock scan (${startNum}–${endNum}). Total cached: ${Object.keys(stockMap).length}`);
+
     const allLoaded = Object.values(stockMap);
     const movers = allLoaded.filter(s => Math.abs(s.pct) >= 5 && Math.abs(s.pct) <= 7);
-        if (movers.length > 0) {
-      const preview = movers
-        .slice(0, 4)
-        .map(m => `${m.symbol} (${m.pct >= 0 ? "+" : ""}${m.pct.toFixed(2)}%)`)
-        .join(", ");
-      moverBannerEl.textContent = `✅ Completed ${startNum}–${endNum} • Next: #${nextNum} | 🔥 5%–7% Movers: ${preview}`;
-    } else {
-      moverBannerEl.textContent = `✅ Completed ${startNum}–${endNum} (${allLoaded.length} live) • Next batch starts at #${nextNum}`;
-    }
+    moverBannerEl.textContent = movers.length > 0
+      ? `✅ Scanned ${startNum}–${endNum} • Next 500 at #${nextNum} | 🔥 5%–7% Movers: ${movers.slice(0, 4).map(m => `${m.symbol} (${m.pct >= 0 ? "+" : ""}${m.pct.toFixed(2)}%)`).join(", ")}`
+      : `✅ Scanned ${startNum}–${endNum} (${allLoaded.length} live) • Next 500 starts at #${nextNum}`;
   } finally {
     isScanning = false;
   }
@@ -300,14 +309,14 @@ if (searchInput) {
     const q = searchInput.value.trim().toUpperCase();
     if (q.length >= 2) {
       searchTimer = setTimeout(async () => {
-        const matches = allSymbols.filter(s => s.includes(q) && !stockMap[s]).slice(0, 10);
+        const matches = allSymbols.filter(s => s.includes(q) && !stockMap[s]).slice(0, 20);
         if (matches.length > 0) {
           moverBannerEl.textContent = `🔍 Fetching live quote for "${q}"...`;
           try {
             const payload = await safeFetchJson(
               `${getApiBase()}/api/quotes?syms=${encodeURIComponent(matches.join(","))}`
             );
-            const items = Array.isArray(payload) ? payload : payload?.quotes || [];
+            const items = Array.isArray(payload) ? payload : (payload?.quotes || []);
             items.forEach(item => {
               if (item && item.symbol) stockMap[item.symbol] = item;
             });
@@ -315,7 +324,6 @@ if (searchInput) {
           } catch (err) {
             appLog(`Search fetch error: ${err.message}`, "ERROR");
           }
-          if (loadedCountEl) loadedCountEl.textContent = Object.keys(stockMap).length;
           renderTable();
         }
       }, 350);
@@ -371,7 +379,7 @@ document.querySelectorAll("th[data-sort]").forEach(th => {
 });
 
 const refreshBtn = document.getElementById("refreshBtn");
-if (refreshBtn) refreshBtn.onclick = () => scanNextBatch(30);
+if (refreshBtn) refreshBtn.onclick = () => scanNextBatch(500);
 
 const exportBtn = document.getElementById("exportBtn");
 if (exportBtn) {
@@ -453,8 +461,9 @@ if (closeNewsBtn) {
 
 (async () => {
   appLog(`App booted on ${window.location.hostname || "local"}`);
+  renderTable();
   await loadAllNseSymbols();
-  await scanNextBatch(30);
-  setInterval(() => scanNextBatch(30), 60000);
+  await scanNextBatch(500);
+  setInterval(() => scanNextBatch(500), 60000);
 })();
 
