@@ -3,89 +3,105 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NSE All Stocks Live Watchlist & Telegram Bot</title>
+  <title>NSE All Stocks Live Screener</title>
   <link rel="stylesheet" href="style.css" />
   <script src="https://jsdelivr.net"></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="dot"></span>
-      <h1>NSE All Stocks Watchlist</h1>
-    </div>
-    <span id="countBadge">0 Watchlist • 0 NSE Available</span>
-  </header>
-
-  <main class="container">
-    <!-- Telegram Config -->
-    <section class="card">
-      <div class="row">
-        <input type="password" id="tgTokenInput" placeholder="Telegram Bot Token (e.g. 123456:ABC...)" />
-        <input type="text" id="tgChatIdInput" placeholder="Telegram Chat ID (e.g. 987654321)" />
-        <button id="saveTgBtn" class="btn btn-primary">Save Telegram</button>
-        <button id="testTgBtn" class="btn btn-accent">Test Alert</button>
+  <main class="page-wrap">
+    <section class="screener-card">
+      <div class="header-block">
+        <h1>NSE All Stocks Live Screener</h1>
+        <p class="subtitle">
+          Loaded <strong id="loadedCount">0</strong> NSE stocks (₹100–₹1,000) • Auto-refresh every 60s
+        </p>
       </div>
-    </section>
 
-    <!-- All NSE Stocks Search, Load & Excel Controls -->
-    <section class="card">
-      <div class="row">
+      <!-- Yellow Mover Status Banner -->
+      <div id="moverBanner" class="mover-banner">
+        Scanning NSE batches for 5%–7% movers...
+      </div>
+
+      <!-- Search & Action Buttons -->
+      <div class="toolbar-row">
         <input
           type="text"
-          id="symbolInput"
-          list="allNseSymbolsList"
-          placeholder="Search all 2,000+ NSE stocks (e.g. RELIANCE, TATASTEEL, ZOMATO)..."
+          id="searchInput"
+          placeholder="Search symbol (e.g. TATA, BANK)..."
         />
-        <datalist id="allNseSymbolsList"></datalist>
-        <button id="addSymbolBtn" class="btn btn-primary">+ Add</button>
-        <button id="loadAllNseBtn" class="btn btn-accent">Load All NSE Stocks</button>
-        <button id="clearWatchlistBtn" class="btn btn-secondary">Reset List</button>
+        <button id="refreshBtn" class="btn btn-blue">Refresh</button>
+        <button id="exportBtn" class="btn btn-purple">Export Excel</button>
       </div>
 
-      <div class="row">
-        <input type="text" id="searchInput" placeholder="Filter watchlist table..." />
-        <label class="btn btn-secondary">
-          Upload Excel
-          <input type="file" id="excelUploadInput" accept=".xlsx,.xls,.csv" hidden />
-        </label>
-        <button id="exportExcelBtn" class="btn btn-secondary">Export Excel</button>
-        <button id="refreshNowBtn" class="btn btn-secondary">Refresh Prices</button>
-        <button id="scanWatchlistBtn" class="btn btn-accent">Send Telegram Snapshot</button>
+      <div class="sub-toolbar">
+        <button id="openNewsBtn" class="btn btn-light">📰 Open News</button>
+        <button id="sendTgBtn" class="btn btn-light">✈️ Send 5%–7% Alert</button>
+        <button id="tgConfigToggle" class="btn btn-light">⚙️ Telegram Setup</button>
       </div>
 
-      <div class="status-bar">
-        <span id="statusText">Loading official NSE equity directory...</span>
+      <!-- Collapsible Telegram Credentials -->
+      <div id="tgConfigBox" class="tg-box hidden">
+        <input type="password" id="tgTokenInput" placeholder="Telegram Bot Token" />
+        <input type="text" id="tgChatIdInput" placeholder="Telegram Chat ID" />
+        <button id="saveTgBtn" class="btn btn-blue">Save</button>
+        <button id="testTgBtn" class="btn btn-light">Test</button>
       </div>
-    </section>
 
-    <!-- Live Watchlist Table -->
-    <section class="card table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>#</th>
-            <th>Symbol</th>
-            <th>Live Price (₹)</th>
-            <th>Change</th>
-            <th>Change %</th>
-            <th>Day High</th>
-            <th>Day Low</th>
-            <th>Action</th>
-          </tr>
-        </thead>
-        <tbody id="watchlistBody"></tbody>
-      </table>
-    </section>
-
-    <!-- Activity Log -->
-    <section class="card">
-      <div class="log-head">
-        <strong>Activity & Telegram Log</strong>
-        <button id="clearLogBtn" class="btn btn-small">Clear</button>
+      <!-- Price Range Filter Box -->
+      <div class="price-filter-box">
+        <span class="filter-label">Price Range (₹):</span>
+        <button class="pill active" data-min="100" data-max="1000">All Prices</button>
+        <button class="pill" data-min="100" data-max="200">₹100 – ₹200</button>
+        <button class="pill" data-min="200" data-max="300">₹200 – ₹300</button>
+        <button class="pill" data-min="300" data-max="400">₹300 – ₹400</button>
+        <button class="pill" data-min="400" data-max="500">₹400 – ₹500</button>
+        <input type="number" id="minPriceInput" class="num-input" placeholder="Min ₹" />
+        <input type="number" id="maxPriceInput" class="num-input" placeholder="Max ₹" />
       </div>
-      <pre id="activityLog">Ready...</pre>
+
+      <!-- Direction Filter Pills -->
+      <div class="dir-pills">
+        <button class="dir-btn active" data-dir="all">All (<span id="countAll">0</span>)</button>
+        <button class="dir-btn" data-dir="high">High (+%) (<span id="countHigh">0</span>)</button>
+        <button class="dir-btn" data-dir="low">Low (-%) (<span id="countLow">0</span>)</button>
+      </div>
+
+      <!-- Sortable Table -->
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th data-sort="symbol">SYMBOL ⇅</th>
+              <th data-sort="price">LIVE PRICE ⇅</th>
+              <th data-sort="diff">VALUE DIFF ⇅</th>
+              <th data-sort="highCurr">HIGH - CURR ⇅</th>
+              <th data-sort="currLow">CURR - LOW ⇅</th>
+            </tr>
+          </thead>
+          <tbody id="screenerBody">
+            <tr>
+              <td colspan="5" class="empty-row">Scanning NSE stocks...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="footer-note">
+        Showing <span id="matchingCount">0</span> matching stocks
+      </div>
     </section>
   </main>
+
+  <!-- News Modal -->
+  <div id="newsModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>📰 Latest NSE Market News</h2>
+        <button id="closeNewsBtn" class="btn btn-light">✕ Close</button>
+      </div>
+      <div id="newsList" class="news-list">Loading latest market headlines...</div>
+    </div>
+  </div>
 
   <script src="app.js"></script>
 </body>
