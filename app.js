@@ -1,20 +1,32 @@
 const WATCHLIST_KEY = "free_nse_watchlist_v1";
+const ALL_NSE_CACHE_KEY = "free_all_nse_symbols_v1";
 const TG_TOKEN_KEY = "free_nse_tg_token_v1";
 const TG_CHAT_KEY = "free_nse_tg_chat_v1";
 
+const FALLBACK_NSE_SYMBOLS = [
+  "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "BHARTIARTL", "SBIN", "INFY",
+  "LICI", "ITC", "HINDUNILVR", "LT", "BAJFINANCE", "HCLTECH", "MARUTI",
+  "SUNPHARMA", "ADANIENT", "KOTAKBANK", "TITAN", "ONGC", "TATAMOTORS",
+  "NTPC", "AXISBANK", "DMART", "ADANIPORTS", "ULTRACEMCO", "WIPRO",
+  "BAJAJFINSV", "COALINDIA", "POWERGRID", "NESTLEIND", "M&M", "JSWSTEEL",
+  "TATASTEEL", "IOC", "GRASIM", "TECHM", "HINDALCO", "BEL", "HAL", "VBL",
+  "TRENT", "ZOMATO", "JIOFIN", "DLF", "SIEMENS", "PIDILITIND", "SBILIFE",
+  "HDFCLIFE", "BAJAJ-AUTO", "EICHERMOT", "DRREDDY", "CIPLA", "APOLLOHOSP",
+  "DIVISLAB", "BPCL", "HEROMOTOCO", "BRITANNIA", "INDUSINDBK", "SHRIRAMFIN",
+  "TATACONSUM", "ADANIPOWER", "ADANIGREEN", "IRFC", "RVNL", "PFC", "RECLTD",
+  "GAIL", "CHOLAFIN", "BANKBARODA", "PNB", "CANBK", "UNIONBANK", "IDFCFIRSTB"
+];
+
+let allNseSymbols = [...FALLBACK_NSE_SYMBOLS];
 let watchlist = JSON.parse(localStorage.getItem(WATCHLIST_KEY) || "null") || [
-  "RELIANCE",
-  "TCS",
-  "HDFCBANK",
-  "INFY",
-  "ICICIBANK",
-  "SBIN"
+  "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN"
 ];
 let priceCache = {};
 
 const tgTokenInput = document.getElementById("tgTokenInput");
 const tgChatIdInput = document.getElementById("tgChatIdInput");
 const symbolInput = document.getElementById("symbolInput");
+const allNseSymbolsList = document.getElementById("allNseSymbolsList");
 const searchInput = document.getElementById("searchInput");
 const watchlistBody = document.getElementById("watchlistBody");
 const statusText = document.getElementById("statusText");
@@ -26,6 +38,17 @@ function logActivity(msg) {
   activityLog.textContent = `[${ts}] ${msg}\n` + activityLog.textContent;
 }
 
+function updateBadges() {
+  countBadge.textContent = `${watchlist.length} Watchlist • ${allNseSymbols.length} NSE Available`;
+}
+
+function populateNseDatalist(symbols) {
+  allNseSymbolsList.innerHTML = symbols
+    .map(sym => `<option value="${sym}"></option>`)
+    .join("");
+  updateBadges();
+}
+
 function saveWatchlist() {
   watchlist = [
     ...new Set(
@@ -35,8 +58,58 @@ function saveWatchlist() {
     )
   ];
   localStorage.setItem(WATCHLIST_KEY, JSON.stringify(watchlist));
-  countBadge.textContent = `${watchlist.length} Stocks`;
+  updateBadges();
   renderTable();
+}
+
+// Fetch all official NSE EQ symbols (2,000+ stocks) via CORS proxy
+async function loadAllNseEquitySymbols() {
+  try {
+    const cached = JSON.parse(localStorage.getItem(ALL_NSE_CACHE_KEY) || "null");
+    if (cached && Array.isArray(cached.symbols) && cached.symbols.length > 500 && Date.now() - cached.time < 86400000) {
+      allNseSymbols = cached.symbols;
+      populateNseDatalist(allNseSymbols);
+      logActivity(`Loaded ${allNseSymbols.length} NSE EQ stocks from cache.`);
+      return;
+    }
+  } catch (e) {}
+
+  const nseCsvUrl = "https://" + "https://nseindia.com";
+  const proxyUrl = "https://" + "api.allorigins.win/raw?url=" + encodeURIComponent(nseCsvUrl);
+
+  try {
+    const res = await fetch(proxyUrl);
+    const csvText = await res.text();
+    if (csvText && csvText.includes("SYMBOL")) {
+      const lines = csvText.split(/\r?\n/);
+      const excludedSeries = new Set(["ST", "BE", "SM", "RR", "BZ", "IT", "GC"]);
+      const parsed = [];
+
+      for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].split(",");
+        const sym = (cols[0] || "").trim().toUpperCase();
+        const series = (cols[2] || "").trim().toUpperCase();
+        if (sym && series === "EQ" && !excludedSeries.has(series)) {
+          parsed.push(sym);
+        }
+      }
+
+      if (parsed.length > 500) {
+        allNseSymbols = [...new Set(parsed)].sort();
+        localStorage.setItem(
+          ALL_NSE_CACHE_KEY,
+          JSON.stringify({ time: Date.now(), symbols: allNseSymbols })
+        );
+        populateNseDatalist(allNseSymbols);
+        logActivity(`✅ Fetched all ${allNseSymbols.length} active NSE EQ stocks!`);
+        return;
+      }
+    }
+  } catch (err) {
+    logActivity("Using built-in NSE symbol list (NSE CSV relay busy).");
+  }
+
+  populateNseDatalist(allNseSymbols);
 }
 
 function renderTable() {
@@ -44,12 +117,15 @@ function renderTable() {
   const filtered = watchlist.filter(s => s.includes(filter));
 
   if (!filtered.length) {
-    watchlistBody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:#9ca3af;padding:20px;">No stocks in watchlist. Add a symbol above.</td></tr>`;
+    watchlistBody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:#9ca3af;padding:20px;">No stocks matching filter.</td></tr>`;
     return;
   }
 
-  watchlistBody.innerHTML = filtered
-    .map(sym => {
+  // Render up to 300 rows at once for fast mobile scrolling; search filters all 2,000+
+  const visibleRows = filtered.slice(0, 300);
+
+  watchlistBody.innerHTML = visibleRows
+    .map((sym, idx) => {
       const d = priceCache[sym] || {};
       const hasPrice = typeof d.price === "number" && d.price > 0;
       const chg = Number(d.change || 0);
@@ -58,6 +134,7 @@ function renderTable() {
 
       return `
         <tr>
+          <td style="color:#9ca3af;">${idx + 1}</td>
           <td><strong>${sym}</strong></td>
           <td>${hasPrice ? "₹" + d.price.toFixed(2) : "—"}</td>
           <td class="${cls}">${hasPrice ? (chg > 0 ? "+" : "") + chg.toFixed(2) : "—"}</td>
@@ -69,6 +146,10 @@ function renderTable() {
       `;
     })
     .join("");
+
+  if (filtered.length > 300) {
+    watchlistBody.innerHTML += `<tr><td colspan="8" style="text-align:center;color:#9ca3af;padding:12px;">Showing first 300 of ${filtered.length} stocks. Use the filter box above to search any symbol instantly.</td></tr>`;
+  }
 }
 
 window.removeSymbol = function (sym) {
@@ -76,10 +157,9 @@ window.removeSymbol = function (sym) {
   saveWatchlist();
 };
 
-// Fetch NSE quote directly from browser using free public CORS relay + Yahoo chart API
 async function fetchSingleQuote(sym) {
-  const target = `https://yahoo.com{encodeURIComponent(sym)}.NS?interval=1d&range=2d`;
-  const proxyUrl = `https://allorigins.win{encodeURIComponent(target)}`;
+  const yahooUrl = "https://" + "https://yahoo.com" + encodeURIComponent(sym) + ".NS?interval=1d&range=2d";
+  const proxyUrl = "https://" + "api.allorigins.win/raw?url=" + encodeURIComponent(yahooUrl);
 
   const res = await fetch(proxyUrl);
   if (!res.ok) throw new Error("Network error");
@@ -102,29 +182,33 @@ async function fetchSingleQuote(sym) {
   return { symbol: sym, price, change, pct, high, low };
 }
 
+let isFetching = false;
 async function refreshAllPrices() {
-  if (!watchlist.length) return;
-  statusText.textContent = "Fetching live NSE prices...";
+  if (!watchlist.length || isFetching) return;
+  isFetching = true;
 
-  // Fetch in small batches of 5 to stay fast and rate-limit safe
-  for (let i = 0; i < watchlist.length; i += 5) {
-    const batch = watchlist.slice(i, i + 5);
+  // Fetch visible/filtered stocks first so what you see updates immediately
+  const filter = searchInput.value.trim().toUpperCase();
+  const targetList = watchlist.filter(s => s.includes(filter)).slice(0, 100);
+
+  statusText.textContent = `Fetching live prices for ${targetList.length} visible stocks...`;
+
+  for (let i = 0; i < targetList.length; i += 5) {
+    const batch = targetList.slice(i, i + 5);
     await Promise.all(
       batch.map(async sym => {
         try {
           priceCache[sym] = await fetchSingleQuote(sym);
-        } catch (e) {
-          // Keep last known value if a single request hiccups
-        }
+        } catch (e) {}
       })
     );
     renderTable();
   }
 
+  isFetching = false;
   statusText.textContent = `Updated ${new Date().toLocaleTimeString()} • Auto-refresh every 10s`;
 }
 
-// Direct browser-to-Telegram API call (100% free, no backend server needed)
 async function sendTelegramMessage(htmlText) {
   const token = (localStorage.getItem(TG_TOKEN_KEY) || "").trim();
   const chatId = (localStorage.getItem(TG_CHAT_KEY) || "").trim();
@@ -135,7 +219,8 @@ async function sendTelegramMessage(htmlText) {
   }
 
   try {
-    const res = await fetch(`https://telegram.org{token}/sendMessage`, {
+    const tgApi = "https://" + "api.telegram.org/bot" + token + "/sendMessage";
+    const res = await fetch(tgApi, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -147,19 +232,18 @@ async function sendTelegramMessage(htmlText) {
     });
     const data = await res.json();
     if (data.ok) {
-      logActivity("✅ Telegram alert sent successfully!");
+      logActivity("✅ Telegram alert sent!");
       return true;
     } else {
       logActivity(`❌ Telegram error: ${data.description}`);
       return false;
     }
   } catch (err) {
-    logActivity(`❌ Network error sending Telegram message: ${err.message}`);
+    logActivity(`❌ Telegram network error: ${err.message}`);
     return false;
   }
 }
 
-// Button handlers
 document.getElementById("saveTgBtn").onclick = () => {
   localStorage.setItem(TG_TOKEN_KEY, tgTokenInput.value.trim());
   localStorage.setItem(TG_CHAT_KEY, tgChatIdInput.value.trim());
@@ -179,6 +263,20 @@ document.getElementById("addSymbolBtn").onclick = () => {
   refreshAllPrices();
 };
 
+document.getElementById("loadAllNseBtn").onclick = () => {
+  watchlist = [...allNseSymbols];
+  saveWatchlist();
+  logActivity(`Loaded all ${watchlist.length} NSE EQ stocks into your watchlist!`);
+  refreshAllPrices();
+};
+
+document.getElementById("clearWatchlistBtn").onclick = () => {
+  watchlist = ["RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN"];
+  saveWatchlist();
+  refreshAllPrices();
+  logActivity("Reset watchlist to default 6 stocks.");
+};
+
 symbolInput.onkeydown = e => {
   if (e.key === "Enter") document.getElementById("addSymbolBtn").click();
 };
@@ -187,23 +285,26 @@ searchInput.oninput = renderTable;
 document.getElementById("refreshNowBtn").onclick = refreshAllPrices;
 
 document.getElementById("scanWatchlistBtn").onclick = async () => {
-  logActivity("Scanning watchlist for gainers/movers...");
+  logActivity("Preparing Telegram snapshot...");
   await refreshAllPrices();
 
   const lines = watchlist
     .map(sym => priceCache[sym])
     .filter(d => d && d.price > 0)
+    .slice(0, 40)
     .map(d => {
       const icon = d.pct >= 0 ? "🟢" : "🔴";
       return `${icon} <b>${d.symbol}</b>: ₹${d.price.toFixed(2)} (${d.pct >= 0 ? "+" : ""}${d.pct.toFixed(2)}%)`;
     });
 
   if (!lines.length) {
-    logActivity("No live prices loaded yet to send.");
+    logActivity("No live prices loaded yet.");
     return;
   }
 
-  const msg = `📊 <b>NSE Watchlist Snapshot (${new Date().toLocaleTimeString()})</b>\n\n` + lines.join("\n");
+  const msg =
+    `📊 <b>NSE Watchlist Snapshot (${new Date().toLocaleTimeString()})</b>\n\n` +
+    lines.join("\n");
   await sendTelegramMessage(msg);
 };
 
@@ -244,8 +345,8 @@ document.getElementById("exportExcelBtn").onclick = () => {
   });
   const ws = XLSX.utils.json_to_sheet(rows);
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, "NSE Watchlist");
-  XLSX.writeFile(wb, "NSE_Live_Watchlist.xlsx");
+  XLSX.utils.book_append_sheet(wb, ws, "NSE All Stocks");
+  XLSX.writeFile(wb, "NSE_All_Stocks_Watchlist.xlsx");
 };
 
 document.getElementById("clearLogBtn").onclick = () => {
@@ -256,5 +357,6 @@ document.getElementById("clearLogBtn").onclick = () => {
 tgTokenInput.value = localStorage.getItem(TG_TOKEN_KEY) || "";
 tgChatIdInput.value = localStorage.getItem(TG_CHAT_KEY) || "";
 saveWatchlist();
+loadAllNseEquitySymbols();
 refreshAllPrices();
 setInterval(refreshAllPrices, 10000);
