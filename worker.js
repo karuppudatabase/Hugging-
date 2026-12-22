@@ -241,5 +241,252 @@ async function analyzeFull3Gate(sym) {
     checkGate1News(sym)
   ]);
 
-  if (!maxChart) return { passed: false, reason: "No history" };
+    if (!maxChart) return { passed: false, reason: "No history" };
+
+  const meta = maxChart.meta || {};
+  const ts = maxChart.timestamp || [];
+  const q = maxChart.indicators?.quote?.[0] || {};
+  const opens = q.open || [];
+  const highs = q.high || [];
+  const lows = q.low || [];
+  const closes = q.close || [];
+  const vols = q.volume || [];
+
+  const valid = [];
+  for (let i = 0; i < ts.length; i++) {
+    if (highs[i] > 0 && lows[i] > 0 && closes[i] > 0) {
+      valid.push({
+        t: ts[i],
+        o: opens[i] > 0 ? opens[i] : closes[i],
+        h: highs[i],
+        l: lows[i],
+        c: closes[i],
+        v: vols[i] || 0
+      });
+    }
+  }
+  if (valid.length < 2) return { passed: false, reason: "Insufficient bars" };
+
+  const currentPrice = Number(meta.regularMarketPrice || valid[valid.length - 1].c);
+  const prevClose = Number(meta.chartPreviousClose || meta.previousClose || valid[valid.length - 2].c);
+  const pctToday = prevClose > 0 ? Number((((currentPrice - prevClose) / prevClose) * 100).toFixed(2)) : 0;
+
+  // Listing -> Peak -> Post-High Low
+  const listPrice = Number(valid[0].o.toFixed(2));
+  const listDate = formatDateDmy(valid[0].t);
+
+  let peakIdx = 0;
+  for (let i = 1; i < valid.length; i++) {
+    if (valid[i].h > valid[peakIdx].h) peakIdx = i;
+  }
+  let peakHigh = Number(valid[peakIdx].h.toFixed(2));
+  let peakDate = formatDateDmy(valid[peakIdx].t);
+  if (currentPrice > peakHigh) {
+    peakHigh = Number(currentPrice.toFixed(2));
+    peakDate = formatDateDmy(Math.floor(Date.now() / 1000));
+    peakIdx = valid.length - 1;
+  }
+
+  const riseFromListPct = listPrice > 0 ? Number((((peakHigh - listPrice) / listPrice) * 100).toFixed(1)) : 0;
+
+  let lowIdx = peakIdx;
+  for (let i = peakIdx; i < valid.length; i++) {
+    if (valid[i].l < valid[lowIdx].l) lowIdx = i;
+  }
+  let postHighLow = Number(valid[lowIdx].l.toFixed(2));
+  let lowDate = formatDateDmy(valid[lowIdx].t);
+  if (currentPrice < postHighLow) {
+    postHighLow = Number(currentPrice.toFixed(2));
+    lowDate = formatDateDmy(Math.floor(Date.now() / 1000));
+  }
+
+  const dropRs = Number((peakHigh - postHighLow).toFixed(2));
+  const fallPct = peakHigh > 0 ? Number(((dropRs / peakHigh) * 100).toFixed(2)) : 0;
+  const recoveryPct = postHighLow > 0 ? Number((((currentPrice - postHighLow) / postHighLow) * 100).toFixed(1)) : 0;
+
+  // Gate 2: 60% to 90% low from ATH | Gate 3: 0% to 20% recovery from post-high low
+  const gate2Pass = fallPct >= 60.0 && fallPct <= 90.0;
+  const gate3Pass = recoveryPct >= 0.0 && recoveryPct <= 20.0;
+
+  // Intraday VWAP & Buy/Sell Volume Flow
+  let dayHigh = Number(meta.regularMarketDayHigh || valid[valid.length - 1].h);
+  let dayLow = Number(meta.regularMarketDayLow || valid[valid.length - 1].l);
+  dayHigh = Math.max(dayHigh, currentPrice);
+  dayLow = dayLow > 0 ? Math.min(dayLow, currentPrice) : currentPrice;
+
+  let vwap = currentPrice;
+  let greenVol = 0;
+  let redVol = 0;
+  let buyValCr = 0;
+  let sellValCr = 0;
+  let totVol = 0;
+
+  if (intraChart && intraChart.timestamp?.length) {
+    const iq = intraChart.indicators?.quote?.[0] || {};
+    const its = intraChart.timestamp;
+    const lastDayStr = new Date((its[its.length - 1] + 19800) * 1000).toISOString().slice(0, 10);
+    let typVolSum = 0;
+
+    for (let i = 0; i < its.length; i++) {
+      const dStr = new Date((its[i] + 19800) * 1000).toISOString().slice(0, 10);
+      if (dStr !== lastDayStr) continue;
+      const c = iq.close?.[i];
+      const o = iq.open?.[i] ?? c;
+      const h = iq.high?.[i] ?? c;
+      const l = iq.low?.[i] ?? c;
+      const v = iq.volume?.[i] || 0;
+      if (!c || c <= 0) continue;
+
+      totVol += v;
+      typVolSum += ((h + l + c) / 3) * v;
+      if (c >= o) {
+        greenVol += v;
+        buyValCr += (c * v) / 1e7;
+      } else {
+        redVol += v;
+        sellValCr += (c * v) / 1e7;
+      }
+    }
+    if (totVol > 0) vwap = Number((typVolSum / totVol).toFixed(2));
+  }
+
+  const combVol = greenVol + redVol;
+  const buyPct = combVol > 0 ? Math.round((greenVol / combVol) * 100) : 50;
+  const sellPct = 100 - buyPct;
+  const turnoverCr = Number((buyValCr + sellValCr).toFixed(2));
+
+  // 20D Avg Vol, 50/200 DMA, 14D RSI, 52W Range
+  const recent20 = valid.slice(-21, -1);
+  const avg20Vol = recent20.length ? recent20.reduce((a, b) => a + b.v, 0) / recent20.length : 0;
+  const rvol = avg20Vol > 0 ? Number(((totVol || valid[valid.length - 1].v) / avg20Vol).toFixed(1)) : 1.0;
+
+  const allCloses = valid.map(x => x.c);
+  const dma50 = allCloses.length >= 50 ? Number((allCloses.slice(-50).reduce((a, b) => a + b, 0) / 50).toFixed(2)) : currentPrice;
+  const dma200 = allCloses.length >= 200 ? Number((allCloses.slice(-200).reduce((a, b) => a + b, 0) / 200).toFixed(2)) : dma50;
+  const rsi14 = calcWilderRsi(allCloses, 14);
+
+  const hist1y = valid.slice(-252);
+  const high52w = Number(Math.max(...hist1y.map(x => x.h), currentPrice).toFixed(2));
+  const low52w = Number(Math.min(...hist1y.map(x => x.l), currentPrice).toFixed(2));
+  const dist52w = high52w > 0 ? Number((((currentPrice - high52w) / high52w) * 100).toFixed(1)) : 0;
+
+  // Nifty 50 Regime
+  let niftyBanner = "🟡 Nifty 50: Neutral";
+  if (niftyChart?.meta?.regularMarketPrice) {
+    const np = Number(niftyChart.meta.regularMarketPrice);
+    const npc = Number(niftyChart.meta.chartPreviousClose || np);
+    const npct = npc > 0 ? (((np - npc) / npc) * 100).toFixed(2) : "0.00";
+    const nIcon = Number(npct) >= 0 ? "🟢" : "🔴";
+    niftyBanner = `${nIcon} Nifty 50: ${np.toLocaleString("en-IN", { maximumFractionDigits: 1 })} (${Number(npct) >= 0 ? "+" : ""}${npct}%)`;
+  }
+
+  return {
+    passed: gate1.passed && gate2Pass && gate3Pass,
+    gate1,
+    gate2Pass,
+    gate3Pass,
+    symbol: sym,
+    currentPrice,
+    pctToday,
+    peakHigh,
+    peakDate,
+    postHighLow,
+    lowDate,
+    fallPct,
+    dropRs,
+    listPrice,
+    listDate,
+    riseFromListPct,
+    recoveryPct,
+    dayHigh: Number(dayHigh.toFixed(1)),
+    dayLow: Number(dayLow.toFixed(1)),
+    greenVol: Math.round(greenVol),
+    redVol: Math.round(redVol),
+    buyPct,
+    sellPct,
+    buyValCr: Number(buyValCr.toFixed(2)),
+    sellValCr: Number(sellValCr.toFixed(2)),
+    turnoverCr,
+    vwap,
+    rvol,
+    dma50,
+    dma200,
+    rsi14,
+    high52w,
+    low52w,
+    dist52w,
+    niftyBanner
+  };
+}
+
+export default {
+  async fetch(request, env) {
+    const reqUrl = new URL(request.url);
+    if (request.method === "OPTIONS") {
+      return new Response(null, { headers: CORS_HEADERS });
+    }
+
+    if (reqUrl.pathname === "/api/symbols") {
+      try {
+        const nseHost = ["nsearchives", "nseindia", "com"].join(".");
+        const csvUrl = `https://${nseHost}/content/equities/EQUITY_L.csv`;
+        const res = await fetch(csvUrl, { headers: { ...HEADERS, Referer: "https://nseindia.com" } });
+        const text = await res.text();
+        const lines = text.split(/\r?\n/);
+        const symbols = [];
+        for (let i = 1; i < lines.length; i++) {
+          const cols = lines[i].split(",");
+          const sym = (cols[0] || "").trim().toUpperCase();
+          const ser = (cols[2] || "").trim().toUpperCase();
+          if (sym && ser === "EQ") symbols.push(sym);
+        }
+        return new Response(JSON.stringify({ symbols: [...new Set(symbols)].sort(), error: null }), {
+          headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+        });
+      } catch (err) {
+        return new Response(JSON.stringify({ symbols: [], error: String(err.message || err) }), {
+          headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+        });
+      }
+    }
+
+    if (reqUrl.pathname === "/api/quotes") {
+      try {
+        const raw = reqUrl.searchParams.get("syms") || "";
+        const syms = raw.split(",").map(s => s.trim().toUpperCase()).filter(Boolean).slice(0, 50);
+        const result = await fetchYahooBulk(syms);
+        return new Response(JSON.stringify(result), {
+          headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+        });
+      } catch (err) {
+        return new Response(JSON.stringify({ quotes: [], errors: [String(err.message || err)] }), {
+          headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+        });
+      }
+    }
+
+    if (reqUrl.pathname === "/api/analyze-3gate") {
+      const sym = (reqUrl.searchParams.get("sym") || "").trim().toUpperCase();
+      if (!sym) return new Response(JSON.stringify({ error: "Missing sym" }), { status: 400, headers: CORS_HEADERS });
+      const analysis = await analyzeFull3Gate(sym);
+      return new Response(JSON.stringify(analysis), {
+        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+      });
+    }
+
+    if (reqUrl.pathname === "/api/proxy") {
+      const targetUrl = reqUrl.searchParams.get("url");
+      if (!targetUrl) return new Response("Missing url", { status: 400 });
+      const res = await fetch(targetUrl, { headers: HEADERS });
+      return new Response(await res.arrayBuffer(), {
+        status: res.status,
+        headers: { ...CORS_HEADERS, "Content-Type": res.headers.get("Content-Type") || "text/plain" }
+      });
+    }
+
+    if (env && env.ASSETS) return env.ASSETS.fetch(request);
+    return new Response("Not Found", { status: 404 });
+  }
+};
+
 
