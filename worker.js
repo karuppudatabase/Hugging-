@@ -14,6 +14,13 @@ const HEADERS = {
   "Accept-Language": "en-US,en;q=0.9"
 };
 
+// Filter Settings (-50% to -95% IPO High -> Low drawdown)
+const MIN_FALL_PCT = 50.0;
+const MAX_FALL_PCT = 95.0;
+const MIN_RECOVERY_PCT = 2.0;
+const MAX_RECOVERY_PCT = 25.0;
+const MIN_TODAY_GAIN_PCT = 1.5;
+
 const GOOD_NEWS_KEYWORDS = [
   "ORDER", "ORDERS", "CONTRACT", "WORK ORDER", "LETTER OF AWARD", "LOA",
   "BAG", "BAGS", "BAGGED", "WIN", "WINS", "WON", "SECURED", "SECURES",
@@ -43,6 +50,21 @@ const BAD_NEWS_KEYWORDS = [
   "FIRE", "ACCIDENT", "SHUTDOWN", "CLOSURE", "STRIKE", "LAWSUIT", "SUIT",
   "SHOW CAUSE", "INVESTIGATION", "PROBE", "SUSPENDED", "DELIST",
   "LOWER CIRCUIT", "PROMOTER SELLS", "STAKE SALE", "OFS"
+];
+
+const NON_INDIAN_EXCHANGE_KEYWORDS = [
+  "PSX", "KARACHI", "KSE-100", "KSE 100", "KSE-30", "KSE 30", "PAKISTAN",
+  "ISLAMABAD", "LAHORE", "DHAKA", "DSE", "COLOMBO", "CSE",
+  "NYSE", "NASDAQ", "DOW JONES", "S&P 500", "WALL STREET",
+  "FTSE", "LONDON STOCK EXCHANGE", "NIKKEI", "TOKYO", "HANG SENG",
+  "SHANGHAI", "KOSPI", "ASX", "TSX", "TORONTO", "EURONEXT", "DAX"
+];
+
+const INDIAN_CONTEXT_KEYWORDS = [
+  "NSE", "BSE", "INDIA", "INDIAN", "MUMBAI", "SEBI", "NIFTY", "SENSEX",
+  "RS", "INR", "CRORE", "CR", "LAKH", "SHARES", "STOCK", "EQUITY",
+  "LIMITED", "LTD", "BOARD", "AGM", "EGM", "DIVIDEND", "QUARTERLY",
+  "Q1", "Q2", "Q3", "Q4", "FY25", "FY26", "FY27", "PROMOTER", "FILING"
 ];
 
 const FALLBACK_ENTRIES = [
@@ -298,28 +320,47 @@ function extractXmlTag(block, tag) {
     .trim();
 }
 
-function matchesStockOrCompany(upperHeadline, sym, companyName) {
-  const escapedSym = escapeRegExpSafe(sym);
-  const symRegex = new RegExp(`(?:^|[^A-Z0-9])${escapedSym}(?:$|[^A-Z0-9])`);
-  if (symRegex.test(upperHeadline)) return true;
+function isStrictlyIndianNseNews(upperHeadline, sym, companyName) {
+  if (NON_INDIAN_EXCHANGE_KEYWORDS.some(badEx => upperHeadline.includes(badEx))) {
+    return false;
+  }
 
-  if (companyName && companyName.length >= 4) {
+  const escapedSym = escapeRegExpSafe(sym);
+  const hyphenIndexRegex = new RegExp(`(?:^|[^A-Z0-9])${escapedSym}-[0-9]+(?:$|[^A-Z0-9])`);
+  if (hyphenIndexRegex.test(upperHeadline)) {
+    return false;
+  }
+
+  const symRegex = new RegExp(`(?:^|[^A-Z0-9])${escapedSym}(?:$|[^A-Z0-9])`);
+  let entityMatched = symRegex.test(upperHeadline);
+
+  if (!entityMatched && companyName && companyName.length >= 4) {
     const words = companyName.split(" ").filter(w => w.length >= 3);
     const shortName = words.slice(0, 2).join(" ");
     if (shortName.length >= 5) {
       const escapedCo = escapeRegExpSafe(shortName);
       const coRegex = new RegExp(`(?:^|[^A-Z0-9])${escapedCo}(?:$|[^A-Z0-9])`);
-      if (coRegex.test(upperHeadline)) return true;
+      entityMatched = coRegex.test(upperHeadline);
     }
   }
-  return false;
+
+  if (!entityMatched) return false;
+
+  const hasIndianContext =
+    upperHeadline.includes("₹") ||
+    INDIAN_CONTEXT_KEYWORDS.some(kw => {
+      const kwRegex = new RegExp(`(?:^|[^A-Z0-9])${escapeRegExpSafe(kw)}(?:$|[^A-Z0-9])`);
+      return kwRegex.test(upperHeadline);
+    });
+
+  return hasIndianContext;
 }
 
 async function checkGate1GlobalNews(sym, companyName = "") {
   const gHost = ["news", "google", "com"].join(".");
   const shortCo = companyName ? companyName.split(" ").slice(0, 2).join(" ") : "";
   const queryTerm = shortCo && shortCo !== sym ? `("${sym}" OR "${shortCo}")` : `"${sym}"`;
-  const q = `${queryTerm} (NSE OR BSE OR share OR stock OR order OR dividend OR profit OR approval OR contract OR AGM OR JV) when:2d`;
+  const q = `${queryTerm} (NSE OR BSE OR India OR crore OR lakh OR share OR stock OR order OR dividend OR profit OR approval OR contract OR AGM OR JV) when:2d`;
 
   const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
   const todayStr = nowIst.toISOString().slice(0, 10);
@@ -352,7 +393,7 @@ async function checkGate1GlobalNews(sym, companyName = "") {
         if (pubDay !== todayStr && pubDay !== yestStr) continue;
 
         let headline = titleRaw;
-        let channel = "Global News";
+        let channel = "Indian Market News";
         if (titleRaw.includes(" - ")) {
           const idx = titleRaw.lastIndexOf(" - ");
           headline = titleRaw.slice(0, idx).trim();
@@ -360,7 +401,7 @@ async function checkGate1GlobalNews(sym, companyName = "") {
         }
 
         const upper = headline.toUpperCase();
-        if (!matchesStockOrCompany(upper, sym, companyName)) continue;
+        if (!isStrictlyIndianNseNews(upper, sym, companyName)) continue;
         if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
         if (!GOOD_NEWS_KEYWORDS.some(g => upper.includes(g))) continue;
 
@@ -391,7 +432,16 @@ async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null,
     precomputedGate1 ? Promise.resolve(precomputedGate1) : checkGate1GlobalNews(sym, companyName)
   ]);
 
-  if (!maxChart) return { passed: false, reason: "No history" };
+  if (!maxChart) {
+    return {
+      passed: false,
+      symbol: sym,
+      gate1,
+      gate2Pass: false,
+      gate3Pass: false,
+      reject_reasons: ["No historical chart data found on Yahoo Finance for NSE"]
+    };
+  }
 
   const meta = maxChart.meta || {};
   const ts = maxChart.timestamp || [];
@@ -415,7 +465,16 @@ async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null,
       });
     }
   }
-  if (valid.length < 2) return { passed: false, reason: "Insufficient bars" };
+  if (valid.length < 2) {
+    return {
+      passed: false,
+      symbol: sym,
+      gate1,
+      gate2Pass: false,
+      gate3Pass: false,
+      reject_reasons: ["Insufficient historical daily bars (< 2 days)"]
+    };
+  }
 
   const currentPrice = Number(meta.regularMarketPrice || valid[valid.length - 1].c);
   const prevClose = valid.length >= 2
@@ -455,8 +514,31 @@ async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null,
   const fallPct = peakHigh > 0 ? Number(((dropRs / peakHigh) * 100).toFixed(2)) : 0;
   const recoveryPct = postHighLow > 0 ? Number((((currentPrice - postHighLow) / postHighLow) * 100).toFixed(1)) : 0;
 
-  const gate2Pass = fallPct >= 60.0 && fallPct <= 90.0;
-  const gate3Pass = recoveryPct >= 5.0 && recoveryPct <= 20.0;
+  const todayGainPass = pctToday >= MIN_TODAY_GAIN_PCT;
+  const gate2Pass = fallPct >= MIN_FALL_PCT && fallPct <= MAX_FALL_PCT;
+  const gate3Pass = recoveryPct >= MIN_RECOVERY_PCT && recoveryPct <= MAX_RECOVERY_PCT;
+
+  const rejectReasons = [];
+  if (!gate1.passed) {
+    rejectReasons.push("Gate 1 Failed: No Indian NSE positive news found today/yesterday");
+  }
+  if (!todayGainPass) {
+    rejectReasons.push(`Today Gain Failed: ${pctToday >= 0 ? "+" : ""}${pctToday}% today (needs >= +${MIN_TODAY_GAIN_PCT}%)`);
+  }
+  if (!gate2Pass) {
+    if (fallPct < MIN_FALL_PCT) {
+      rejectReasons.push(`Gate 2 Failed: Fall from IPO High is -${fallPct}% (needs -${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%, too shallow)`);
+    } else {
+      rejectReasons.push(`Gate 2 Failed: Fall from IPO High is -${fallPct}% (needs -${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%, fell >${MAX_FALL_PCT}%)`);
+    }
+  }
+  if (!gate3Pass) {
+    if (recoveryPct < MIN_RECOVERY_PCT) {
+      rejectReasons.push(`Gate 3 Failed: Rebound from Post-High Low is +${recoveryPct}% (needs +${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%, not bounced enough yet)`);
+    } else {
+      rejectReasons.push(`Gate 3 Failed: Rebound from Post-High Low is +${recoveryPct}% (needs +${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%, already rallied >${MAX_RECOVERY_PCT}%)`);
+    }
+  }
 
   let dayHigh = Math.max(Number(meta.regularMarketDayHigh || valid[valid.length - 1].h), currentPrice);
   let dayLow = Number(meta.regularMarketDayLow || valid[valid.length - 1].l);
@@ -530,11 +612,14 @@ async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null,
   }
 
   return {
-    passed: gate1.passed && gate2Pass && gate3Pass,
+    passed: gate1.passed && todayGainPass && gate2Pass && gate3Pass,
+    reject_reasons: rejectReasons,
     gate1,
+    todayGainPass,
     gate2Pass,
     gate3Pass,
     symbol: sym,
+    exchange: "NSE India",
     companyName,
     currentPrice,
     pctToday,
@@ -600,14 +685,14 @@ function buildTelegramMessage(a, alertNum) {
   return [
     `📉 Alert #${alertNum} Today (${chCount}/42 News Channels) | ${a.niftyBanner}`,
     ``,
-    `🔻 [-${a.fallPct}% Low] | ${liveInd} Live Price: ₹${fmt(a.currentPrice)} (${pctSign}${a.pctToday.toFixed(2)}% today) [24/7 Live Feed]`,
+    `🔻 [-${a.fallPct}% Low] | ${liveInd} Live Price: ₹${fmt(a.currentPrice)} (${pctSign}${a.pctToday.toFixed(2)}% today) [NSE India]`,
     `• ${a.symbol} (${pctSign}${a.pctToday.toFixed(2)}% today) | Live: ₹${fmt(a.currentPrice)}`,
-    `  ✅ Gate 1 Pass (Global News - ${chCount} Channel(s) - Today & Yesterday):`,
+    `  ✅ Gate 1 Pass (NSE India News - ${chCount} Channel(s) - Today & Yesterday):`,
     newsLines,
     `    🔗 <a href="${nseLink}">NSE Live Quote</a>`,
-    `  ✅ Gate 2 Pass (IPO High → Post-High Low): ₹${fmt(a.peakHigh)} → ₹${fmt(a.postHighLow)} (${a.lowDate}) [-${a.fallPct}% | -₹${fmt(a.dropRs)}]`,
+    `  ✅ Gate 2 Pass (-${MIN_FALL_PCT}% to -${MAX_FALL_PCT}% IPO High → Low): ₹${fmt(a.peakHigh)} → ₹${fmt(a.postHighLow)} (${a.lowDate}) [-${a.fallPct}% | -₹${fmt(a.dropRs)}]`,
     `  🏛️ IPO Listing → Peak: ₹${fmt(a.listPrice)} (${a.listDate}) → ₹${fmt(a.peakHigh)} (${a.peakDate}) [+${a.riseFromListPct}%]`,
-    `  ✅ Gate 3 Pass (+5% to +20% Low → Current): ₹${fmt(a.currentPrice)} (+${a.recoveryPct}% from post-high low)`,
+    `  ✅ Gate 3 Pass (+${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}% Low → Current): ₹${fmt(a.currentPrice)} (+${a.recoveryPct}% from post-high low)`,
     `  🟢 Today High: ₹${a.dayHigh.toFixed(1)} | 🔴 LOW Today Low: ₹${a.dayLow.toFixed(1)}`,
     `  🟢 HIGH Buy Vol: ${a.greenVol.toLocaleString("en-IN")} (${a.buyPct}%) | Val: ₹${a.buyValCr} Cr`,
     `  🔴 LOW Sell Vol: ${a.redVol.toLocaleString("en-IN")} (${a.sellPct}%) | Val: ₹${a.sellValCr} Cr`,
@@ -620,6 +705,84 @@ function buildTelegramMessage(a, alertNum) {
     `    🟡 14D RSI: ${a.rsi14 ?? "N/A"}`,
     `    ${w52Ind} 52W Range: ₹${a.low52w.toFixed(2)} – ₹${a.high52w.toFixed(1)} (${a.dist52w}% from 52W High)`
   ].join(NL);
+}
+
+async function fetchMarketWideGoodNews(allEntries) {
+  const gHost = ["news", "google", "com"].join(".");
+  const queries = [
+    `(NSE OR BSE) India (order OR contract OR profit OR dividend OR approval OR JV OR AGM) when:2d`,
+    `(NSE OR BSE) stock India (bags OR wins OR surges OR bonus OR split OR acquisition) when:2d`
+  ];
+
+  const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
+  const todayStr = nowIst.toISOString().slice(0, 10);
+  const yestStr = new Date(nowIst.getTime() - 86400000).toISOString().slice(0, 10);
+
+  const matchedMap = new Map();
+
+  for (const q of queries) {
+    try {
+      const rssUrl = `https://${gHost}/rss/search?q=${encodeURIComponent(q)}&hl=en-IN&gl=IN&ceid=IN:en`;
+      const res = await fetch(rssUrl, { headers: HEADERS });
+      if (!res.ok) continue;
+      const xml = await res.text();
+      const parts = xml.split("<item>");
+
+      for (let i = 1; i < parts.length; i++) {
+        const endIdx = parts[i].indexOf("</item>");
+        const block = endIdx !== -1 ? parts[i].slice(0, endIdx) : parts[i];
+        const titleRaw = extractXmlTag(block, "title");
+        const linkRaw = extractXmlTag(block, "link");
+        const pubRaw = extractXmlTag(block, "pubDate");
+        if (!titleRaw || !pubRaw) continue;
+
+        const pubDate = new Date(pubRaw);
+        if (Number.isNaN(pubDate.getTime())) continue;
+        const pubIst = new Date(pubDate.getTime() + 5.5 * 3600 * 1000);
+        const pubDay = pubIst.toISOString().slice(0, 10);
+        if (pubDay !== todayStr && pubDay !== yestStr) continue;
+
+        let headline = titleRaw;
+        let channel = "Indian Market News";
+        if (titleRaw.includes(" - ")) {
+          const idx = titleRaw.lastIndexOf(" - ");
+          headline = titleRaw.slice(0, idx).trim();
+          channel = titleRaw.slice(idx + 3).trim();
+        }
+
+        const upper = headline.toUpperCase();
+        if (NON_INDIAN_EXCHANGE_KEYWORDS.some(b => upper.includes(b))) continue;
+        if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
+        if (!GOOD_NEWS_KEYWORDS.some(g => upper.includes(g))) continue;
+
+        for (const entry of allEntries) {
+          if (matchedMap.has(entry.symbol)) continue;
+          if (isStrictlyIndianNseNews(upper, entry.symbol, entry.name)) {
+            matchedMap.set(entry.symbol, {
+              symbol: entry.symbol,
+              companyName: entry.name,
+              gate1: {
+                passed: true,
+                channels: [channel],
+                items: [
+                  {
+                    dayTag: pubDay === todayStr ? "TODAY" : "YESTERDAY",
+                    channel,
+                    headline,
+                    link: linkRaw,
+                    tsIst: formatIstFull(pubDate)
+                  }
+                ]
+              }
+            });
+            break;
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  return [...matchedMap.values()];
 }
 
 async function callTelegram(token, method, payload) {
@@ -665,8 +828,8 @@ async function runBackgroundCronScan(env) {
 
     const bulk = await fetchYahooBulk(sliceSyms);
     const movers = (bulk.quotes || [])
-      .filter(q => Math.abs(q.pct) >= 0.5)
-      .sort((a, b) => Math.abs(b.pct) - Math.abs(a.pct))
+      .filter(q => q.pct >= MIN_TODAY_GAIN_PCT)
+      .sort((a, b) => b.pct - a.pct)
       .map(q => q.symbol);
 
     const todayStr = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
@@ -714,17 +877,39 @@ async function runBackgroundCronScan(env) {
     }
 
     const sentSymbols = [];
-    for (const item of newsPassed.slice(0, 4)) {
-      if (alerted.includes(item.sym)) continue;
+    const goodNewsReport = [];
+
+    for (const item of newsPassed.slice(0, 6)) {
+      if (alerted.includes(item.sym)) {
+        goodNewsReport.push({
+          symbol: item.sym,
+          headline: item.gate1.items[0]?.headline || "",
+          channel: item.gate1.items[0]?.channel || "",
+          result: "SKIPPED (Already alerted today)"
+        });
+        continue;
+      }
+
       const analysis = await analyzeFull3Gate(
         item.sym,
         nameMap.get(item.sym) || "",
         sharedNiftyBanner,
         item.gate1
       );
+
       if (analysis?.passed) {
         alerted.push(item.sym);
         sentSymbols.push(item.sym);
+        goodNewsReport.push({
+          symbol: item.sym,
+          headline: item.gate1.items[0]?.headline || "",
+          channel: item.gate1.items[0]?.channel || "",
+          pct_today: `+${analysis.pctToday}%`,
+          fall_pct: `-${analysis.fallPct}%`,
+          recovery_pct: `+${analysis.recoveryPct}%`,
+          result: "PASSED & ALERT SENT TO TELEGRAM"
+        });
+
         const tracker = `📋 ALERTED_${todayStr}: ${alerted.join(", ")}`.slice(0, 4096);
         if (pinnedId) {
           await callTelegram(token, "editMessageText", { chat_id: chatId, message_id: pinnedId, text: tracker });
@@ -740,20 +925,40 @@ async function runBackgroundCronScan(env) {
           parse_mode: "HTML",
           disable_web_page_preview: true
         });
+      } else {
+        goodNewsReport.push({
+          symbol: item.sym,
+          headline: item.gate1.items[0]?.headline || "",
+          channel: item.gate1.items[0]?.channel || "",
+          live_price: analysis?.currentPrice ?? null,
+          pct_today: analysis?.pctToday !== undefined ? `${analysis.pctToday >= 0 ? "+" : ""}${analysis.pctToday}%` : "N/A",
+          ipo_peak: analysis?.peakHigh ?? null,
+          post_high_low: analysis?.postHighLow ?? null,
+          fall_pct: analysis?.fallPct !== undefined ? `-${analysis.fallPct}%` : "N/A",
+          recovery_pct: analysis?.recoveryPct !== undefined ? `+${analysis.recoveryPct}%` : "N/A",
+          result: "REJECTED",
+          rejected_reason: (analysis?.reject_reasons || ["Unknown rejection"]).join(" | ")
+        });
       }
     }
 
     return {
       status: "ok",
+      exchange: "NSE India Only",
+      active_filters: {
+        fall_range: `-${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%`,
+        recovery_range: `+${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%`,
+        min_today_gain: `>= +${MIN_TODAY_GAIN_PCT}%`
+      },
       timestamp_ist: timestampIst,
       slice: `${sliceIdx + 1}/${totalSlices}`,
       symbols_in_slice: sliceSyms.length,
       quotes_fetched: (bulk.quotes || []).length,
-      movers_found: movers.length,
+      green_movers_found: movers.length,
       news_checked: unalertedMovers.length,
-      news_passed: newsPassed.map(x => x.sym),
+      good_news_stocks_count: newsPassed.length,
+      good_news_stocks_details: goodNewsReport,
       channels_count: detectedChannels.size,
-      channels_found: [...detectedChannels],
       matched: sentSymbols.length > 0 ? `YES (${sentSymbols.join(", ")})` : "NO",
       alerts_sent: sentSymbols
     };
@@ -775,7 +980,7 @@ async function handleFetch(request, env) {
 
     if (reqUrl.pathname === "/api/symbols") {
       const entries = await getNseEntries();
-      return new Response(JSON.stringify({ symbols: entries.map(e => e.symbol), error: null }), {
+      return new Response(JSON.stringify({ exchange: "NSE India", symbols: entries.map(e => e.symbol), error: null }), {
         headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
       });
     }
@@ -803,6 +1008,53 @@ async function handleFetch(request, env) {
       return new Response(JSON.stringify(analysis, null, 2), {
         headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
       });
+    }
+
+    if (reqUrl.pathname === "/api/good-news") {
+      const timestampIst = formatIstFull(new Date());
+      const allEntries = await getNseEntries();
+      const candidates = await fetchMarketWideGoodNews(allEntries);
+      const audited = [];
+      for (const item of candidates.slice(0, 12)) {
+        const analysis = await analyzeFull3Gate(item.symbol, item.companyName, "🟡 Nifty 50: Audit", item.gate1);
+        audited.push({
+          symbol: item.symbol,
+          company_name: item.companyName,
+          news_day: item.gate1.items[0]?.dayTag || "",
+          channel: item.gate1.items[0]?.channel || "",
+          headline: item.gate1.items[0]?.headline || "",
+          live_price: analysis?.currentPrice ?? null,
+          pct_today: analysis?.pctToday !== undefined ? `${analysis.pctToday >= 0 ? "+" : ""}${analysis.pctToday}%` : "N/A",
+          ipo_peak: analysis?.peakHigh ?? null,
+          post_high_low: analysis?.postHighLow ?? null,
+          fall_pct: analysis?.fallPct !== undefined ? `-${analysis.fallPct}%` : "N/A",
+          recovery_pct: analysis?.recoveryPct !== undefined ? `+${analysis.recoveryPct}%` : "N/A",
+          status: analysis?.passed ? "PASSED (ALL 3 GATES)" : "REJECTED",
+          rejected_reason: analysis?.passed
+            ? "None — Passed all 3 gates!"
+            : (analysis?.reject_reasons || ["Failed gate check"]).join(" | ")
+        });
+      }
+      return new Response(
+        JSON.stringify(
+          {
+            status: "ok",
+            exchange: "NSE India Only",
+            active_filters: {
+              fall_range: `-${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%`,
+              recovery_range: `+${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%`,
+              min_today_gain: `>= +${MIN_TODAY_GAIN_PCT}%`
+            },
+            timestamp_ist: timestampIst,
+            total_good_news_stocks_found: candidates.length,
+            audited_count: audited.length,
+            stocks: audited
+          },
+          null,
+          2
+        ),
+        { headers: { ...CORS_HEADERS, "Content-Type": "application/json" } }
+      );
     }
 
     if (reqUrl.pathname === "/api/test-cron") {
