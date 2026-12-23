@@ -42,6 +42,18 @@ const BAD_NEWS_KEYWORDS = [
   "LOWER CIRCUIT", "PROMOTER SELLS", "STAKE SALE", "OFS"
 ];
 
+const FALLBACK_SYMBOLS = [
+  "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "BHARTIARTL", "ITC",
+  "LT", "HINDUNILVR", "BAJFINANCE", "MARUTI", "SUNPHARMA", "AXISBANK", "TATAMOTORS",
+  "NTPC", "KOTAKBANK", "TITAN", "ONGC", "ADANIENT", "ADANIPORTS", "POWERGRID",
+  "ULTRACEMCO", "ASIANPAINT", "COALINDIA", "BAJAJFINSV", "WIPRO", "JSWSTEEL",
+  "TATASTEEL", "HCLTECH", "M&M", "ZOMATO", "TRENT", "BEL", "HAL", "VBL", "DLF",
+  "INDIGO", "SIEMENS", "IRFC", "PFC", "RECLTD", "GAIL", "IOC", "BPCL", "PNB",
+  "BANKBARODA", "CANBK", "UNIONBANK", "IDFCFIRSTB", "SUZLON", "YESBANK", "IDEA",
+  "RVNL", "IRCTC", "MAZDOCK", "COCHINSHIP", "BHEL", "NHPC", "SJVN", "TATAPOWER",
+  "ADANIGREEN", "ADANIPOWER", "JIOFIN", "PAYTM", "NYKAA", "POLICYBZR", "DMART"
+];
+
 function formatDateDmy(tsSec) {
   const d = new Date(tsSec * 1000 + 5.5 * 3600 * 1000);
   const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -91,33 +103,51 @@ function calcWilderRsi(closes, period = 14) {
 }
 
 async function getNseSymbolsList() {
-  const nseHost = ["nsearchives", "nseindia", "com"].join(".");
-  const csvUrl = `https://${nseHost}/content/equities/EQUITY_L.csv`;
-  const res = await fetch(csvUrl, { headers: { ...HEADERS, Referer: "https://nseindia.com" } });
-  const text = await res.text();
-  const lines = text.split(/?
+  try {
+    const nseHost = ["nsearchives", "nseindia", "com"].join(".");
+    const csvUrl = `https://${nseHost}/content/equities/EQUITY_L.csv`;
+    const res = await fetch(csvUrl, {
+      headers: {
+        ...HEADERS,
+        Referer: "https://www.nseindia.com/",
+        Origin: "https://www.nseindia.com"
+      }
+    });
+    if (res.ok) {
+      const text = await res.text();
+      const lines = text.split(/?
 /);
-  const symbols = [];
-  for (let i = 1; i < lines.length; i++) {
-    const cols = lines[i].split(",");
-    const sym = (cols[0] || "").trim().toUpperCase();
-    const ser = (cols[2] || "").trim().toUpperCase();
-    if (sym && ser === "EQ") symbols.push(sym);
-  }
-  return [...new Set(symbols)].sort();
+      const symbols = [];
+      for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].split(",");
+        const sym = (cols[0] || "").trim().toUpperCase();
+        const ser = (cols[2] || "").trim().toUpperCase();
+        if (sym && ser === "EQ") symbols.push(sym);
+      }
+      if (symbols.length > 50) {
+        return [...new Set(symbols)].sort();
+      }
+    }
+  } catch (e) {}
+  return [...FALLBACK_SYMBOLS].sort();
 }
 
 async function fetchYahooChartSingle(sym, range = "2d", interval = "1d") {
-  const host = ["query2", "finance", "yahoo", "com"].join(".");
-  const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
-  const url = `https://${host}/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${interval}&range=${range}&includePrePost=true`;
-  const res = await fetch(url, { headers: HEADERS });
-  if (!res.ok) return null;
-  const json = await res.json();
-  return json?.chart?.result?.[0] || null;
+  try {
+    const host = ["query2", "finance", "yahoo", "com"].join(".");
+    const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
+    const url = `https://${host}/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${interval}&range=${range}&includePrePost=true`;
+    const res = await fetch(url, { headers: HEADERS });
+    if (!res.ok) return null;
+    const json = await res.json();
+    return json?.chart?.result?.[0] || null;
+  } catch (e) {
+    return null;
+  }
 }
 
 async function fetchYahooBulk(syms) {
+  if (!syms || !syms.length) return { quotes: [], errors: [] };
   try {
     const host = ["query1", "finance", "yahoo", "com"].join(".");
     const tickers = syms.map(s => `${s}.NS`).join(",");
@@ -154,9 +184,10 @@ async function fetchYahooBulk(syms) {
     }
   } catch (e) {}
 
+  const limitedSyms = syms.slice(0, 25);
   const settled = await Promise.all(
-    syms.map(async sym => {
-      const r = await fetchYahooChartSingle(sym, "2d", "1d").catch(() => null);
+    limitedSyms.map(async sym => {
+      const r = await fetchYahooChartSingle(sym, "2d", "1d");
       if (!r) return null;
       const meta = r.meta || {};
       const quote = r.indicators?.quote?.[0] || {};
@@ -259,11 +290,11 @@ async function checkGate1News(sym) {
   return { passed: matched.length > 0, items: matched, channels: [...channels] };
 }
 
-async function analyzeFull3Gate(sym) {
+async function analyzeFull3Gate(sym, sharedNiftyBanner = null) {
   const [maxChart, intraChart, niftyChart, gate1] = await Promise.all([
     fetchYahooChartSingle(sym, "max", "1d"),
     fetchYahooChartSingle(sym, "2d", "1m"),
-    fetchYahooChartSingle("^NSEI", "2d", "1d"),
+    sharedNiftyBanner ? Promise.resolve(null) : fetchYahooChartSingle("^NSEI", "2d", "1d"),
     checkGate1News(sym)
   ]);
 
@@ -391,8 +422,8 @@ async function analyzeFull3Gate(sym) {
   const low52w = Number(Math.min(...hist1y.map(x => x.l), currentPrice).toFixed(2));
   const dist52w = high52w > 0 ? Number((((currentPrice - high52w) / high52w) * 100).toFixed(1)) : 0;
 
-  let niftyBanner = "🟡 Nifty 50: Neutral";
-  if (niftyChart?.meta?.regularMarketPrice) {
+  let niftyBanner = sharedNiftyBanner || "🟡 Nifty 50: Neutral";
+  if (!sharedNiftyBanner && niftyChart?.meta?.regularMarketPrice) {
     const np = Number(niftyChart.meta.regularMarketPrice);
     const npc = Number(niftyChart.meta.chartPreviousClose || np);
     const npct = npc > 0 ? (((np - npc) / npc) * 100).toFixed(2) : "0.00";
@@ -494,150 +525,175 @@ function buildTelegramHtml(a, alertNum) {
 }
 
 async function callTelegram(token, method, payload) {
-  const host = ["api", "telegram", "org"].join(".");
-  const res = await fetch(`https://${host}/bot${token}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
-  });
-  const json = await res.json();
-  return json.ok ? json.result : null;
+  try {
+    const host = ["api", "telegram", "org"].join(".");
+    const res = await fetch(`https://${host}/bot${token}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const json = await res.json();
+    return json.ok ? json.result : { _error: json.description || "Telegram API error" };
+  } catch (e) {
+    return { _error: String(e.message || e) };
+  }
 }
 
 async function runBackgroundCronScan(env) {
-  const token = (env?.TELEGRAM_BOT_TOKEN || "").trim();
-  const chatId = (env?.TELEGRAM_CHAT_ID || "").trim();
-  if (!token || !chatId) {
-    console.log("[CRON] Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID secret in Cloudflare");
-    return { status: "skipped", reason: "Missing Cloudflare Telegram secrets" };
-  }
+  try {
+    const token = (env?.TELEGRAM_BOT_TOKEN || "").trim();
+    const chatId = (env?.TELEGRAM_CHAT_ID || "").trim();
+    if (!token || !chatId) {
+      return {
+        status: "skipped",
+        reason: "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in Cloudflare Worker Secrets"
+      };
+    }
 
-  const allSyms = await getNseSymbolsList();
-  if (!allSyms.length) return { status: "error", reason: "Empty NSE symbol list" };
+    const allSyms = await getNseSymbolsList();
+    if (!allSyms.length) return { status: "error", reason: "Empty NSE symbol list" };
 
-  const sliceSize = 150;
-  const totalSlices = Math.ceil(allSyms.length / sliceSize);
-  const minuteIdx = Math.floor(Date.now() / 60000);
-  const sliceIdx = minuteIdx % totalSlices;
-  const sliceSyms = allSyms.slice(sliceIdx * sliceSize, (sliceIdx + 1) * sliceSize);
+    // Keep slice small (25 symbols) so even fallback chart calls stay well under Cloudflare's 50-subrequest limit
+    const sliceSize = 25;
+    const totalSlices = Math.ceil(allSyms.length / sliceSize);
+    const minuteIdx = Math.floor(Date.now() / 60000);
+    const sliceIdx = minuteIdx % totalSlices;
+    const sliceSyms = allSyms.slice(sliceIdx * sliceSize, (sliceIdx + 1) * sliceSize);
 
-  const movers = [];
-  for (let i = 0; i < sliceSyms.length; i += 50) {
-    const bulk = await fetchYahooBulk(sliceSyms.slice(i, i + 50));
+    const bulk = await fetchYahooBulk(sliceSyms);
+    const movers = [];
     for (const q of (bulk.quotes || [])) {
       if (Math.abs(q.pct) >= 0.5) movers.push(q.symbol);
     }
-  }
 
-  const todayStr = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
-  const chatInfo = await callTelegram(token, "getChat", { chat_id: chatId });
-  const pinned = chatInfo?.pinned_message || {};
-  const pinnedText = pinned.text || "";
-  const pinnedId = pinnedText.includes("ALERTED_") ? pinned.message_id : null;
-  let alerted = [];
-  if (pinnedText.includes(`ALERTED_${todayStr}:`)) {
-    const raw = pinnedText.split(`ALERTED_${todayStr}:`)[1].trim();
-    if (raw && raw !== "None") {
-      alerted = raw.split(",").map(s => s.trim().toUpperCase()).filter(Boolean);
+    const todayStr = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+    const chatInfo = await callTelegram(token, "getChat", { chat_id: chatId });
+    if (chatInfo?._error) {
+      return { status: "telegram_error", reason: chatInfo._error };
     }
-  }
 
-  const sentSymbols = [];
-  for (const sym of movers.slice(0, 12)) {
-    if (alerted.includes(sym)) continue;
-    const analysis = await analyzeFull3Gate(sym);
-    if (analysis?.passed) {
-      alerted.push(sym);
-      sentSymbols.push(sym);
-      const tracker = `📋 ALERTED_${todayStr}: ${alerted.join(", ")}`.slice(0, 4096);
-      if (pinnedId) {
-        await callTelegram(token, "editMessageText", { chat_id: chatId, message_id: pinnedId, text: tracker });
-      } else {
-        const s = await callTelegram(token, "sendMessage", { chat_id: chatId, text: tracker, disable_notification: true });
-        if (s?.message_id) {
-          await callTelegram(token, "pinChatMessage", { chat_id: chatId, message_id: s.message_id, disable_notification: true });
-        }
+    const pinned = chatInfo?.pinned_message || {};
+    const pinnedText = pinned.text || "";
+    const pinnedId = pinnedText.includes("ALERTED_") ? pinned.message_id : null;
+    let alerted = [];
+    if (pinnedText.includes(`ALERTED_${todayStr}:`)) {
+      const raw = pinnedText.split(`ALERTED_${todayStr}:`)[1].trim();
+      if (raw && raw !== "None") {
+        alerted = raw.split(",").map(s => s.trim().toUpperCase()).filter(Boolean);
       }
-      await callTelegram(token, "sendMessage", {
-        chat_id: chatId,
-        text: buildTelegramHtml(analysis, alerted.length).slice(0, 4096),
-        parse_mode: "HTML",
-        disable_web_page_preview: true
-      });
     }
-  }
 
-  console.log(`[CRON] Slice ${sliceIdx + 1}/${totalSlices} (${sliceSyms.length} syms), movers=${movers.length}, alerted=${sentSymbols.length}`);
-  return {
-    status: "ok",
-    slice: `${sliceIdx + 1}/${totalSlices}`,
-    movers_checked: Math.min(movers.length, 12),
-    alerts_sent: sentSymbols
-  };
+    let sharedNiftyBanner = "🟡 Nifty 50: Neutral";
+    const niftyChart = await fetchYahooChartSingle("^NSEI", "2d", "1d");
+    if (niftyChart?.meta?.regularMarketPrice) {
+      const np = Number(niftyChart.meta.regularMarketPrice);
+      const npc = Number(niftyChart.meta.chartPreviousClose || np);
+      const npct = npc > 0 ? (((np - npc) / npc) * 100).toFixed(2) : "0.00";
+      const nIcon = Number(npct) >= 0 ? "🟢" : "🔴";
+      sharedNiftyBanner = `${nIcon} Nifty 50: ${np.toLocaleString("en-IN", { maximumFractionDigits: 1 })} (${Number(npct) >= 0 ? "+" : ""}${npct}%)`;
+    }
+
+    const sentSymbols = [];
+    const checkedSyms = movers.slice(0, 4);
+    for (const sym of checkedSyms) {
+      if (alerted.includes(sym)) continue;
+      const analysis = await analyzeFull3Gate(sym, sharedNiftyBanner);
+      if (analysis?.passed) {
+        alerted.push(sym);
+        sentSymbols.push(sym);
+        const tracker = `📋 ALERTED_${todayStr}: ${alerted.join(", ")}`.slice(0, 4096);
+        if (pinnedId) {
+          await callTelegram(token, "editMessageText", { chat_id: chatId, message_id: pinnedId, text: tracker });
+        } else {
+          const s = await callTelegram(token, "sendMessage", { chat_id: chatId, text: tracker, disable_notification: true });
+          if (s?.message_id) {
+            await callTelegram(token, "pinChatMessage", { chat_id: chatId, message_id: s.message_id, disable_notification: true });
+          }
+        }
+        await callTelegram(token, "sendMessage", {
+          chat_id: chatId,
+          text: buildTelegramHtml(analysis, alerted.length).slice(0, 4096),
+          parse_mode: "HTML",
+          disable_web_page_preview: true
+        });
+      }
+    }
+
+    return {
+      status: "ok",
+      slice: `${sliceIdx + 1}/${totalSlices}`,
+      symbols_in_slice: sliceSyms.length,
+      movers_found: movers.length,
+      movers_checked: checkedSyms,
+      alerts_sent: sentSymbols
+    };
+  } catch (err) {
+    return { status: "error", reason: String(err?.stack || err?.message || err) };
+  }
 }
 
 async function handleFetch(request, env) {
-  const reqUrl = new URL(request.url);
-  if (request.method === "OPTIONS") {
-    return new Response(null, { headers: CORS_HEADERS });
-  }
+  try {
+    const reqUrl = new URL(request.url);
+    if (request.method === "OPTIONS") {
+      return new Response(null, { headers: CORS_HEADERS });
+    }
 
-  if (reqUrl.pathname === "/api/symbols") {
-    try {
+    if (reqUrl.pathname === "/api/symbols") {
       const symbols = await getNseSymbolsList();
       return new Response(JSON.stringify({ symbols, error: null }), {
         headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
       });
-    } catch (err) {
-      return new Response(JSON.stringify({ symbols: [], error: String(err.message || err) }), {
-        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-      });
     }
-  }
 
-  if (reqUrl.pathname === "/api/quotes") {
-    try {
+    if (reqUrl.pathname === "/api/quotes") {
       const raw = reqUrl.searchParams.get("syms") || "";
-      const syms = raw.split(",").map(s => s.trim().toUpperCase()).filter(Boolean).slice(0, 50);
+      const syms = raw.split(",").map(s => s.trim().toUpperCase()).filter(Boolean).slice(0, 25);
       const result = await fetchYahooBulk(syms);
       return new Response(JSON.stringify(result), {
         headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
       });
-    } catch (err) {
-      return new Response(JSON.stringify({ quotes: [], errors: [String(err.message || err)] }), {
+    }
+
+    if (reqUrl.pathname === "/api/analyze-3gate") {
+      const sym = (reqUrl.searchParams.get("sym") || "").trim().toUpperCase();
+      if (!sym) {
+        return new Response(JSON.stringify({ error: "Missing sym" }), {
+          status: 400,
+          headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+        });
+      }
+      const analysis = await analyzeFull3Gate(sym);
+      return new Response(JSON.stringify(analysis), {
         headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
       });
     }
-  }
 
-  if (reqUrl.pathname === "/api/analyze-3gate") {
-    const sym = (reqUrl.searchParams.get("sym") || "").trim().toUpperCase();
-    if (!sym) return new Response(JSON.stringify({ error: "Missing sym" }), { status: 400, headers: CORS_HEADERS });
-    const analysis = await analyzeFull3Gate(sym);
-    return new Response(JSON.stringify(analysis), {
+    if (reqUrl.pathname === "/api/test-cron") {
+      const summary = await runBackgroundCronScan(env);
+      return new Response(JSON.stringify(summary, null, 2), {
+        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+      });
+    }
+
+    if (reqUrl.pathname === "/api/proxy") {
+      const targetUrl = reqUrl.searchParams.get("url");
+      if (!targetUrl) return new Response("Missing url", { status: 400, headers: CORS_HEADERS });
+      const res = await fetch(targetUrl, { headers: HEADERS });
+      return new Response(await res.arrayBuffer(), {
+        status: res.status,
+        headers: { ...CORS_HEADERS, "Content-Type": res.headers.get("Content-Type") || "text/plain" }
+      });
+    }
+
+    if (env && env.ASSETS) return env.ASSETS.fetch(request);
+    return new Response("Not Found", { status: 404, headers: CORS_HEADERS });
+  } catch (err) {
+    return new Response(JSON.stringify({ error: String(err?.stack || err?.message || err) }), {
+      status: 500,
       headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
     });
   }
-
-  if (reqUrl.pathname === "/api/test-cron") {
-    const summary = await runBackgroundCronScan(env);
-    return new Response(JSON.stringify(summary), {
-      headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-    });
-  }
-
-  if (reqUrl.pathname === "/api/proxy") {
-    const targetUrl = reqUrl.searchParams.get("url");
-    if (!targetUrl) return new Response("Missing url", { status: 400 });
-    const res = await fetch(targetUrl, { headers: HEADERS });
-    return new Response(await res.arrayBuffer(), {
-      status: res.status,
-      headers: { ...CORS_HEADERS, "Content-Type": res.headers.get("Content-Type") || "text/plain" }
-    });
-  }
-
-  if (env && env.ASSETS) return env.ASSETS.fetch(request);
-  return new Response("Not Found", { status: 404 });
 }
 
 async function handleScheduled(event, env, ctx) {
