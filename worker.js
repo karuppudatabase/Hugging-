@@ -1,3 +1,6 @@
+const NL = String.fromCharCode(10);
+const CR = String.fromCharCode(13);
+
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -102,6 +105,16 @@ function calcWilderRsi(closes, period = 14) {
   return Number((100 - 100 / (1 + rs)).toFixed(1));
 }
 
+function escapeRegExpSafe(str) {
+  const specials = ".*+?^${}()|[]\\";
+  let out = "";
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    out += specials.includes(ch) ? "\\" + ch : ch;
+  }
+  return out;
+}
+
 async function getNseSymbolsList() {
   try {
     const nseHost = ["nsearchives", "nseindia", "com"].join(".");
@@ -115,7 +128,7 @@ async function getNseSymbolsList() {
     });
     if (res.ok) {
       const text = await res.text();
-      const lines = text.split(new RegExp("\r?\n"));
+      const lines = text.split(CR).join("").split(NL);
       const symbols = [];
       for (let i = 1; i < lines.length; i++) {
         const cols = lines[i].split(",");
@@ -215,6 +228,20 @@ async function fetchYahooBulk(syms) {
   return { quotes: settled.filter(Boolean), errors: [] };
 }
 
+function extractXmlTag(block, tag) {
+  const openTag = `<${tag}>`;
+  const closeTag = `</${tag}>`;
+  const s = block.indexOf(openTag);
+  if (s === -1) return "";
+  const e = block.indexOf(closeTag, s + openTag.length);
+  if (e === -1) return "";
+  return block
+    .slice(s + openTag.length, e)
+    .split("<![CDATA[").join("")
+    .split("]]>").join("")
+    .trim();
+}
+
 async function checkGate1News(sym) {
   const gHost = ["news", "google", "com"].join(".");
   const queries = [
@@ -230,13 +257,6 @@ async function checkGate1News(sym) {
   const seen = new Set();
   const channels = new Set();
 
-  const itemRegex = new RegExp("<item>[\s\S]*?<\/item>", "g");
-  const titleRegex = new RegExp("<title>([\s\S]*?)<\/title>");
-  const linkRegex = new RegExp("<link>([\s\S]*?)<\/link>");
-  const pubRegex = new RegExp("<pubDate>([\s\S]*?)<\/pubDate>");
-  const cdataRegex = new RegExp("<!\[CDATA\[|\]\]>", "g");
-  const escapeRegex = new RegExp("[.*+?^${}()|[\]\\]", "g");
-
   for (const q of queries) {
     if (matched.length >= 3) break;
     try {
@@ -244,16 +264,15 @@ async function checkGate1News(sym) {
       const res = await fetch(rssUrl, { headers: HEADERS });
       if (!res.ok) continue;
       const xml = await res.text();
-      const itemBlocks = xml.match(itemRegex) || [];
+      const parts = xml.split("<item>");
 
-      for (const block of itemBlocks) {
+      for (let i = 1; i < parts.length; i++) {
         if (matched.length >= 3) break;
-        const titleMatch = block.match(titleRegex);
-        const linkMatch = block.match(linkRegex);
-        const pubMatch = block.match(pubRegex);
-        const titleRaw = (titleMatch ? titleMatch[1] : "").replace(cdataRegex, "").trim();
-        const linkRaw = (linkMatch ? linkMatch[1] : "").trim();
-        const pubRaw = (pubMatch ? pubMatch[1] : "").trim();
+        const endIdx = parts[i].indexOf("</item>");
+        const block = endIdx !== -1 ? parts[i].slice(0, endIdx) : parts[i];
+        const titleRaw = extractXmlTag(block, "title");
+        const linkRaw = extractXmlTag(block, "link");
+        const pubRaw = extractXmlTag(block, "pubDate");
         if (!titleRaw || !pubRaw) continue;
 
         const pubDate = new Date(pubRaw);
@@ -271,7 +290,7 @@ async function checkGate1News(sym) {
         }
 
         const upper = headline.toUpperCase();
-        const escapedSym = sym.replace(escapeRegex, "\$&");
+        const escapedSym = escapeRegExpSafe(sym);
         const symRegex = new RegExp(`(?:^|[^A-Z0-9])${escapedSym}(?:$|[^A-Z0-9])`);
         if (!symRegex.test(upper)) continue;
         if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
@@ -489,8 +508,7 @@ function buildTelegramHtml(a, alertNum) {
       const link = it.link?.startsWith("http") ? it.link : nseLink;
       return `    🟢 [<b>${it.dayTag} | ${it.channel}</b>] <a href="${link}">${safeTitle}</a> [${it.tsIst}]`;
     })
-    .join("
-");
+    .join(NL);
 
   const diffRs = Number((a.currentPrice - a.dayHigh).toFixed(2));
   const diffPct = a.dayHigh > 0 ? Number((((a.currentPrice - a.dayHigh) / a.dayHigh) * 100).toFixed(2)) : 0;
@@ -526,8 +544,7 @@ function buildTelegramHtml(a, alertNum) {
     `    ${dmaInd} DMA State: ${dmaStatus} (50D: ₹${fmt(a.dma50)} | 200D: ₹${fmt(a.dma200)})`,
     `    🟡 14D RSI: ${a.rsi14 ?? "N/A"}`,
     `    ${w52Ind} 52W Range: ₹${a.low52w.toFixed(2)} – ₹${a.high52w.toFixed(1)} (${a.dist52w}% from 52W High)`
-  ].join("
-");
+  ].join(NL);
 }
 
 async function callTelegram(token, method, payload) {
