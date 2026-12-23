@@ -393,28 +393,42 @@ function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, companyName) 
   return isIndianChannel || hasIndianContext;
 }
 
+
 async function checkGate1GlobalNews(sym, companyName = "") {
   const gHost = ["news", "google", "com"].join(".");
+  const yHost = ["feeds", "finance", "yahoo", "com"].join(".");
   const shortCo = companyName ? companyName.split(" ").slice(0, 2).join(" ") : "";
   const queryTerm = shortCo && shortCo !== sym ? `${sym} OR "${shortCo}"` : `${sym}`;
-  // Simpler query without complex boolean nesting
   const q = `${queryTerm} India stock when:3d`;
 
-  const cutoffMs = Date.now() - 72 * 3600 * 1000; // Last 72 hours
+  const cutoffMs = Date.now() - 72 * 3600 * 1000;
   const matched = [];
   const seen = new Set();
   const channels = new Set();
-  const debug = { status: 0, rawItems: 0, sampleHeadlines: [] };
+  const debug = { gStatus: 0, yStatus: 0, rawItems: 0, sampleHeadlines: [] };
 
-  try {
-    const rssUrl = `https://${gHost}/rss/search?q=${encodeURIComponent(q)}&hl=en-IN&gl=IN&ceid=IN:en`;
-    const res = await fetch(rssUrl, { headers: HEADERS });
-    debug.status = res.status;
+  const urls = [
+    {
+      source: "google",
+      url: `https://${gHost}/rss/search?q=${encodeURIComponent(q)}&hl=en-IN&gl=IN&ceid=IN:en`
+    },
+    {
+      source: "yahoo",
+      url: `https://${yHost}/rss/2.0/headline?s=${encodeURIComponent(sym)}.NS&region=IN&lang=en-IN`
+    }
+  ];
 
-    if (res.ok) {
+  for (const feed of urls) {
+    if (matched.length >= 3) break;
+    try {
+      const res = await fetch(feed.url, { headers: HEADERS });
+      if (feed.source === "google") debug.gStatus = res.status;
+      else debug.yStatus = res.status;
+      if (!res.ok) continue;
+
       const xml = await res.text();
       const parts = xml.split("<item>");
-      debug.rawItems = Math.max(0, parts.length - 1);
+      debug.rawItems += Math.max(0, parts.length - 1);
 
       for (let i = 1; i < parts.length; i++) {
         if (matched.length >= 3) break;
@@ -431,7 +445,7 @@ async function checkGate1GlobalNews(sym, companyName = "") {
         if (Number.isNaN(pubDate.getTime()) || pubDate.getTime() < cutoffMs) continue;
 
         let headline = titleRaw;
-        let channel = "Indian Market News";
+        let channel = feed.source === "yahoo" ? "Yahoo Finance India" : "Indian Market News";
         if (titleRaw.includes(" - ")) {
           const idx = titleRaw.lastIndexOf(" - ");
           headline = titleRaw.slice(0, idx).trim();
@@ -439,7 +453,10 @@ async function checkGate1GlobalNews(sym, companyName = "") {
         }
 
         const upper = headline.toUpperCase();
-        if (!isStrictlyIndianNseNews(upper, channel.toUpperCase(), sym, companyName)) continue;
+        // Yahoo .NS feed is already specific to the NSE ticker
+        if (feed.source === "google") {
+          if (!isStrictlyIndianNseNews(upper, channel.toUpperCase(), sym, companyName)) continue;
+        }
         if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
         if (!GOOD_NEWS_KEYWORDS.some(g => upper.includes(g))) continue;
 
@@ -460,9 +477,9 @@ async function checkGate1GlobalNews(sym, companyName = "") {
           tsIst: formatIstFull(pubDate)
         });
       }
+    } catch (e) {
+      debug.error = String(e);
     }
-  } catch (e) {
-    debug.error = String(e);
   }
 
   return { passed: matched.length > 0, items: matched, channels: [...channels], debug };
