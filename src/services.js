@@ -53,23 +53,29 @@ export async function getNseEntries() {
 }
 
 export async function fetchYahooChartSingle(sym, range = "2d", interval = "1m") {
-  try {
-    const host = ["query2", "finance", "yahoo", "com"].join(".");
-    const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
-    const url = `https://${host}/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${interval}&range=${range}&includePrePost=true&_t=${Date.now()}`;
-    const res = await fetch(url, {
-      headers: {
-        ...HEADERS,
-        "Cache-Control": "no-cache, no-store"
-      },
-      cf: { cacheTtl: 0, cacheEverything: false }
-    });
-    if (!res.ok) return null;
-    const json = await res.json();
-    return json?.chart?.result?.[0] || null;
-  } catch (e) {
-    return null;
+  const hosts = [
+    ["query2", "finance", "yahoo", "com"].join("."),
+    ["query1", "finance", "yahoo", "com"].join(".")
+  ];
+  const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
+
+  for (const host of hosts) {
+    try {
+      const url = `https://${host}/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${interval}&range=${range}&includePrePost=true&_t=${Date.now()}`;
+      const res = await fetch(url, {
+        headers: {
+          ...HEADERS,
+          "Cache-Control": "no-cache, no-store"
+        },
+        cf: { cacheTtl: 0, cacheEverything: false }
+      });
+      if (!res.ok) continue;
+      const json = await res.json();
+      const result = json?.chart?.result?.[0] || null;
+      if (result) return result;
+    } catch (e) {}
   }
+  return null;
 }
 
 export function extractLatest24x7Price(chartResult, fallbackClose = 0) {
@@ -137,46 +143,128 @@ async function getYahooAuth(forceRefresh = false) {
     return cachedYahooAuth;
   }
 
+  const cookieEndpoints = [
+    "https://fc.yahoo.com",
+    "https://finance.yahoo.com/quote/RELIANCE.NS"
+  ];
+
+  for (const endpoint of cookieEndpoints) {
+    try {
+      const fcRes = await fetch(endpoint, {
+        headers: {
+          "User-Agent": HEADERS["User-Agent"],
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9"
+        },
+        redirect: "manual"
+      });
+
+      const rawSetCookie = fcRes.headers.get("set-cookie") || "";
+      const cookie = rawSetCookie
+        .split(/,(?=[^;]+=[^;]+)/)
+        .map(c => c.split(";")[0].trim())
+        .filter(Boolean)
+        .join("; ");
+
+      if (!cookie) continue;
+
+      const crumbRes = await fetch("https://query1.finance.yahoo.com/v1/test/getcrumb", {
+        headers: {
+          "User-Agent": HEADERS["User-Agent"],
+          "Cookie": cookie,
+          "Accept": "text/plain,*/*"
+        }
+      });
+
+      if (!crumbRes.ok) continue;
+      const crumb = (await crumbRes.text()).trim();
+
+      if (crumb && !crumb.includes("<")) {
+        cachedYahooAuth = {
+          cookie,
+          crumb,
+          expiresAt: Date.now() + 25 * 60 * 1000
+        };
+        return cachedYahooAuth;
+      }
+    } catch (e) {}
+  }
+
+  return { cookie: "", crumb: "", expiresAt: 0 };
+}
+
+async function fetchNseDirectQuotes(syms, errors) {
+  const quotes = [];
+  const symSet = new Set(syms);
+
   try {
-    const fcRes = await fetch("https://fc.yahoo.com", {
+    const baseRes = await fetch("https://www.nseindia.com", {
       headers: {
         "User-Agent": HEADERS["User-Agent"],
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-      },
-      redirect: "manual"
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9"
+      }
     });
 
-    const rawSetCookie = fcRes.headers.get("set-cookie") || "";
+    const rawSetCookie = baseRes.headers.get("set-cookie") || "";
     const cookie = rawSetCookie
       .split(/,(?=[^;]+=[^;]+)/)
       .map(c => c.split(";")[0].trim())
       .filter(Boolean)
       .join("; ");
 
-    if (!cookie) return { cookie: "", crumb: "", expiresAt: 0 };
+    if (!cookie) return quotes;
 
-    const crumbRes = await fetch("https://query1.finance.yahoo.com/v1/test/getcrumb", {
-      headers: {
-        "User-Agent": HEADERS["User-Agent"],
-        "Cookie": cookie,
-        "Accept": "text/plain,*/*"
+    const indices = ["NIFTY%20TOTAL%20MARKET", "SECURITIES%20IN%20F%26O"];
+    const seen = new Set();
+
+    for (const idx of indices) {
+      const apiRes = await fetch(`https://www.nseindia.com/api/equity-stockIndices?index=${idx}`, {
+        headers: {
+          "User-Agent": HEADERS["User-Agent"],
+          "Accept": "application/json,*/*",
+          "Referer": "https://www.nseindia.com/market-data/live-equity-market",
+          "Cookie": cookie
+        }
+      });
+
+      if (!apiRes.ok) continue;
+      const json = await apiRes.json();
+      const rows = json?.data || [];
+
+      for (const row of rows) {
+        const rawSym = String(row.symbol || "").trim().toUpperCase();
+        if (!rawSym || !symSet.has(rawSym) || seen.has(rawSym)) continue;
+        const price = Number(row.lastPrice || 0);
+        const prevClose = Number(row.previousClose || price);
+        if (price <= 0) continue;
+
+        seen.add(rawSym);
+        const diff = Number((price - prevClose).toFixed(2));
+        const pct = Number(Number(row.pChange || 0).toFixed(2));
+        const dayHigh = Number(row.dayHigh || price);
+        const dayLow = Number(row.dayLow || price);
+
+        quotes.push({
+          symbol: rawSym,
+          price: Number(price.toFixed(2)),
+          diff,
+          pct,
+          marketState: "NSE_DIRECT",
+          high: Number(dayHigh.toFixed(2)),
+          low: Number(dayLow.toFixed(2)),
+          highCurr: Math.max(0, Number((dayHigh - price).toFixed(2))),
+          currLow: Math.max(0, Number((price - dayLow).toFixed(2)))
+        });
       }
-    });
+    }
 
-    if (!crumbRes.ok) return { cookie: "", crumb: "", expiresAt: 0 };
-    const crumb = (await crumbRes.text()).trim();
-
-    if (crumb && !crumb.includes("<")) {
-      cachedYahooAuth = {
-        cookie,
-        crumb,
-        expiresAt: Date.now() + 25 * 60 * 1000
-      };
-      return cachedYahooAuth;
+    if (quotes.length > 0) {
+      errors.push(`NSE Direct fallback fetched ${quotes.length} quotes`);
     }
   } catch (e) {}
 
-  return { cookie: "", crumb: "", expiresAt: 0 };
+  return quotes;
 }
 
 async function fetchYahooChartBatchFallback(syms, errors) {
@@ -216,7 +304,7 @@ async function fetchYahooChartBatchFallback(syms, errors) {
     if (item) quotes.push(item);
   }
   if (quotes.length > 0) {
-    errors.push(`Used v8 chart fallback (${quotes.length}/${sampleSyms.length} quotes) because v7 returned 401`);
+    errors.push(`Used v8 chart fallback (${quotes.length}/${sampleSyms.length} quotes)`);
   }
   return { quotes, errors };
 }
@@ -303,6 +391,10 @@ export async function fetchYahooBulk(syms) {
   }
 
   if (quotes.length === 0) {
+    const nseQuotes = await fetchNseDirectQuotes(syms, errors);
+    if (nseQuotes.length > 0) {
+      return { quotes: nseQuotes, errors };
+    }
     return await fetchYahooChartBatchFallback(syms, errors);
   }
 
@@ -473,7 +565,7 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
 
 export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null, precomputedGate1 = null) {
   const [maxChart, intraChart, niftyChart, gate1] = await Promise.all([
-    fetchYahooChartSingle(sym, "max", "1d"),
+    fetchYahooChartSingle(sym, "10y", "1d").then(r => r || fetchYahooChartSingle(sym, "5y", "1d")),
     fetchYahooChartSingle(sym, "2d", "1m"),
     sharedNiftyBanner ? Promise.resolve(null) : fetchYahooChartSingle("^NSEI", "2d", "1m"),
     precomputedGate1 ? Promise.resolve(precomputedGate1) : checkGate1GlobalNews(sym, companyName)
