@@ -356,27 +356,65 @@ function isStrictlyIndianNseNews(upperHeadline, sym, companyName) {
   return entityMatched;
 }
 
+
+const INDIAN_NEWS_DOMAINS = [
+  "ECONOMIC TIMES", "MONEYCONTROL", "LIVEMINT", "MINT", "BUSINESS STANDARD",
+  "FINANCIAL EXPRESS", "CNBC", "NDTV", "ZEE BUSINESS", "HINDU BUSINESSLINE",
+  "REUTERS", "BLOOMBERG", "THE HINDU", "TIMES OF INDIA", "INDIA TODAY",
+  "NSE", "BSE", "INDIA", "INDIAN"
+];
+
+function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, companyName) {
+  if (NON_INDIAN_EXCHANGE_KEYWORDS.some(badEx => upperHeadline.includes(badEx))) {
+    return false;
+  }
+
+  const escapedSym = escapeRegExpSafe(sym);
+  if (new RegExp(`(?:^|[^A-Z0-9])${escapedSym}-[0-9]+(?:$|[^A-Z0-9])`).test(upperHeadline)) {
+    return false;
+  }
+
+  let entityMatched = new RegExp(`(?:^|[^A-Z0-9])${escapedSym}(?:$|[^A-Z0-9])`).test(upperHeadline);
+  if (!entityMatched && companyName && companyName.length >= 4) {
+    const shortName = companyName.split(" ").filter(w => w.length >= 3).slice(0, 2).join(" ");
+    if (shortName.length >= 4) {
+      entityMatched = new RegExp(`(?:^|[^A-Z0-9])${escapeRegExpSafe(shortName)}(?:$|[^A-Z0-9])`).test(upperHeadline);
+    }
+  }
+  if (!entityMatched) return false;
+
+  const isIndianChannel = INDIAN_NEWS_DOMAINS.some(src => upperChannel.includes(src));
+  const hasIndianContext =
+    upperHeadline.includes("₹") ||
+    INDIAN_CONTEXT_KEYWORDS.some(kw =>
+      new RegExp(`(?:^|[^A-Z0-9])${escapeRegExpSafe(kw)}(?:$|[^A-Z0-9])`).test(upperHeadline)
+    );
+
+  return isIndianChannel || hasIndianContext;
+}
+
 async function checkGate1GlobalNews(sym, companyName = "") {
   const gHost = ["news", "google", "com"].join(".");
   const shortCo = companyName ? companyName.split(" ").slice(0, 2).join(" ") : "";
-  const q = shortCo && shortCo !== sym
-    ? `"${sym}" OR "${shortCo}" stock NSE`
-    : `"${sym}" share OR stock NSE`;
+  const queryTerm = shortCo && shortCo !== sym ? `${sym} OR "${shortCo}"` : `${sym}`;
+  // Simpler query without complex boolean nesting
+  const q = `${queryTerm} India stock when:3d`;
 
-  const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
-  const todayStr = nowIst.toISOString().slice(0, 10);
-  const yestStr = new Date(nowIst.getTime() - 86400000).toISOString().slice(0, 10);
-
+  const cutoffMs = Date.now() - 72 * 3600 * 1000; // Last 72 hours
   const matched = [];
   const seen = new Set();
   const channels = new Set();
+  const debug = { status: 0, rawItems: 0, sampleHeadlines: [] };
 
   try {
     const rssUrl = `https://${gHost}/rss/search?q=${encodeURIComponent(q)}&hl=en-IN&gl=IN&ceid=IN:en`;
-    const res = await fetch(rssUrl, { headers: RSS_HEADERS });
+    const res = await fetch(rssUrl, { headers: HEADERS });
+    debug.status = res.status;
+
     if (res.ok) {
       const xml = await res.text();
       const parts = xml.split("<item>");
+      debug.rawItems = Math.max(0, parts.length - 1);
 
       for (let i = 1; i < parts.length; i++) {
         if (matched.length >= 3) break;
@@ -387,11 +425,10 @@ async function checkGate1GlobalNews(sym, companyName = "") {
         const pubRaw = extractXmlTag(block, "pubDate");
         if (!titleRaw || !pubRaw) continue;
 
+        if (debug.sampleHeadlines.length < 3) debug.sampleHeadlines.push(titleRaw);
+
         const pubDate = new Date(pubRaw);
-        if (Number.isNaN(pubDate.getTime())) continue;
-        const pubIst = new Date(pubDate.getTime() + 5.5 * 3600 * 1000);
-        const pubDay = pubIst.toISOString().slice(0, 10);
-        if (pubDay !== todayStr && pubDay !== yestStr) continue;
+        if (Number.isNaN(pubDate.getTime()) || pubDate.getTime() < cutoffMs) continue;
 
         let headline = titleRaw;
         let channel = "Indian Market News";
@@ -402,17 +439,21 @@ async function checkGate1GlobalNews(sym, companyName = "") {
         }
 
         const upper = headline.toUpperCase();
-        if (!isStrictlyIndianNseNews(upper, sym, companyName)) continue;
-        if (BAD_NEWS_KEYWORDS.some(b => hasWordMatch(upper, b))) continue;
-        if (!GOOD_NEWS_KEYWORDS.some(g => hasWordMatch(upper, g))) continue;
+        if (!isStrictlyIndianNseNews(upper, channel.toUpperCase(), sym, companyName)) continue;
+        if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
+        if (!GOOD_NEWS_KEYWORDS.some(g => upper.includes(g))) continue;
 
         const key = upper.slice(0, 65);
         if (seen.has(key)) continue;
         seen.add(key);
         channels.add(channel);
 
+        const isToday =
+          new Date(pubDate.getTime() + 5.5 * 3600 * 1000).toISOString().slice(0, 10) ===
+          new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+
         matched.push({
-          dayTag: pubDay === todayStr ? "TODAY" : "YESTERDAY",
+          dayTag: isToday ? "TODAY" : "RECENT",
           channel,
           headline,
           link: linkRaw,
@@ -420,10 +461,13 @@ async function checkGate1GlobalNews(sym, companyName = "") {
         });
       }
     }
-  } catch (e) {}
+  } catch (e) {
+    debug.error = String(e);
+  }
 
-  return { passed: matched.length > 0, items: matched, channels: [...channels] };
+  return { passed: matched.length > 0, items: matched, channels: [...channels], debug };
 }
+
 
 async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null, precomputedGate1 = null) {
   const [maxChart, intraChart, niftyChart, gate1] = await Promise.all([
