@@ -131,34 +131,64 @@ export function extractLatest24x7Price(chartResult, fallbackClose = 0) {
 }
 
 export async function fetchYahooBulk(syms) {
+export async function fetchYahooBulk(syms) {
   if (!syms || !syms.length) return { quotes: [], errors: [] };
-  const limitedSyms = syms.slice(0, 25);
+  const host = ["query1", "finance", "yahoo", "com"].join(".");
+  const quotes = [];
+  const errors = [];
 
-  const settled = await Promise.all(
-    limitedSyms.map(async sym => {
-      const r = await fetchYahooChartSingle(sym, "1d", "1m");
-      if (!r) return null;
-      const { price, prevClose, dayHigh, dayLow } = extractLatest24x7Price(r, 0);
-      if (price <= 0) return null;
+  // Split into chunks of 100 symbols (300 stocks = only 3 HTTP requests)
+  for (let i = 0; i < syms.length; i += 100) {
+    const chunk = syms.slice(i, i + 100);
+    const tickers = chunk.map(s => (s.startsWith("^") ? s : `${s}.NS`)).join(",");
+    const url = `https://${host}/v7/finance/quote?symbols=${encodeURIComponent(tickers)}`;
 
-      const diff = Number((price - prevClose).toFixed(2));
-      const pct = prevClose > 0 ? Number(((diff / prevClose) * 100).toFixed(2)) : 0;
+    try {
+      const res = await fetch(url, {
+        headers: {
+          ...HEADERS,
+          "Cache-Control": "no-cache"
+        }
+      });
 
-      return {
-        symbol: sym,
-        price,
-        diff,
-        pct,
-        high: dayHigh,
-        low: dayLow,
-        highCurr: Math.max(0, Number((dayHigh - price).toFixed(2))),
-        currLow: Math.max(0, Number((price - dayLow).toFixed(2)))
-      };
-    })
-  );
+      if (!res.ok) {
+        errors.push(`HTTP ${res.status}`);
+        continue;
+      }
 
-  return { quotes: settled.filter(Boolean), errors: [] };
+      const json = await res.json();
+      const results = json?.quoteResponse?.result || [];
+
+      for (const q of results) {
+        const rawSym = String(q.symbol || "").replace(/\.NS$/i, "").toUpperCase();
+        const price = Number(q.regularMarketPrice || 0);
+        const prevClose = Number(q.regularMarketPreviousClose || price);
+        if (!rawSym || price <= 0) continue;
+
+        const diff = Number((price - prevClose).toFixed(2));
+        const pct = prevClose > 0 ? Number(((diff / prevClose) * 100).toFixed(2)) : 0;
+        const dayHigh = Number(q.regularMarketDayHigh || price);
+        const dayLow = Number(q.regularMarketDayLow || price);
+
+        quotes.push({
+          symbol: rawSym,
+          price: Number(price.toFixed(2)),
+          diff,
+          pct,
+          high: Number(dayHigh.toFixed(2)),
+          low: Number(dayLow.toFixed(2)),
+          highCurr: Math.max(0, Number((dayHigh - price).toFixed(2))),
+          currLow: Math.max(0, Number((price - dayLow).toFixed(2)))
+        });
+      }
+    } catch (e) {
+      errors.push(String(e));
+    }
+  }
+
+  return { quotes, errors };
 }
+
 
 export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, companyName) {
   if (NON_INDIAN_EXCHANGE_KEYWORDS.some(badEx => upperHeadline.includes(badEx))) {
