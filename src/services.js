@@ -1,6 +1,7 @@
 import {
   NL, CR, HEADERS, MIN_FALL_PCT, MAX_FALL_PCT, MIN_RECOVERY_PCT,
-  MAX_RECOVERY_PCT, MIN_TODAY_GAIN_PCT, GOOD_NEWS_KEYWORDS, BAD_NEWS_KEYWORDS,
+  MAX_RECOVERY_PCT, MIN_TODAY_GAIN_PCT, DEAL_PROMOTER_KEYWORDS,
+  GOOD_NEWS_KEYWORDS, BAD_NEWS_KEYWORDS,
   NON_INDIAN_EXCHANGE_KEYWORDS, INDIAN_CONTEXT_KEYWORDS, INDIAN_NEWS_DOMAINS,
   FALLBACK_ENTRIES
 } from "./config.js";
@@ -64,15 +65,16 @@ export async function fetchYahooChartSingle(sym, range = "2d", interval = "1m") 
       const url = `https://${host}/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${interval}&range=${range}&includePrePost=true&_t=${Date.now()}`;
       const res = await fetch(url, {
         headers: {
-          ...HEADERS,
-          "Cache-Control": "no-cache, no-store"
-        },
-        cf: { cacheTtl: 0, cacheEverything: false }
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "Accept": "*/*"
+        }
       });
       if (!res.ok) continue;
       const json = await res.json();
       const result = json?.chart?.result?.[0] || null;
-      if (result) return result;
+      if (result && (result.timestamp?.length || result.meta?.regularMarketPrice > 0)) {
+        return result;
+      }
     } catch (e) {}
   }
   return null;
@@ -273,7 +275,7 @@ async function fetchYahooChartBatchFallback(syms, errors) {
 
   const settled = await Promise.all(
     sampleSyms.map(async sym => {
-      const r = await fetchYahooChartSingle(sym, "2d", "1d");
+      const r = await fetchYahooChartSingle(sym, "5d", "1d");
       if (!r || !r.meta) return null;
       const meta = r.meta;
       const price = Number(meta.regularMarketPrice || 0);
@@ -447,6 +449,7 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
   const matched = [];
   const seen = new Set();
   const channels = new Set();
+  const dealTriggers = new Set();
   const debug = { feedStatuses: {}, rawItems: 0, sampleHeadlines: [] };
 
   const feeds = [
@@ -455,8 +458,8 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
       url: `https://${gHost}/rss/search?q=${encodeURIComponent(`${entityQuery} (NSE OR BSE OR stock OR shares) when:2d`)}&hl=en-IN&gl=IN&ceid=IN:en`
     },
     {
-      source: "google_nse_filings",
-      url: `https://${gHost}/rss/search?q=${encodeURIComponent(`${entityQuery} (site:nseindia.com OR "NSE filing" OR "exchange filing" OR "board meeting" OR "work order") when:2d`)}&hl=en-IN&gl=IN&ceid=IN:en`
+      source: "google_deals_promoter",
+      url: `https://${gHost}/rss/search?q=${encodeURIComponent(`${entityQuery} ("bulk deal" OR "block deal" OR "promoter" OR "stake" OR "NSE filing") when:2d`)}&hl=en-IN&gl=IN&ceid=IN:en`
     },
     {
       source: "bing_latest",
@@ -552,6 +555,11 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
       if (BAD_NEWS_KEYWORDS.some(b => hasWordMatch(upper, b))) continue;
       if (!GOOD_NEWS_KEYWORDS.some(g => hasWordMatch(upper, g))) continue;
 
+      const matchedDealKw = DEAL_PROMOTER_KEYWORDS.find(dk => hasWordMatch(upper, dk));
+      if (matchedDealKw) {
+        dealTriggers.add(matchedDealKw);
+      }
+
       const key = `${channel.toUpperCase()}_${upper.slice(0, 50)}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -563,20 +571,29 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
         dayTag: pubIstDay === todayStr ? "TODAY" : "YESTERDAY",
         channel,
         headline,
+        isDealOrPromoter: Boolean(matchedDealKw),
+        dealKeyword: matchedDealKw || null,
         link: cleanLink,
         tsIst: formatIstFull(pubDate)
       });
     }
   }
 
-  return { passed: matched.length > 0, items: matched, channels: [...channels], debug };
+  return {
+    passed: matched.length > 0,
+    hasDealOrPromoter: dealTriggers.size > 0,
+    dealTriggers: [...dealTriggers],
+    items: matched,
+    channels: [...channels],
+    debug
+  };
 }
 
 export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null, precomputedGate1 = null) {
   const [maxChart, intraChart, niftyChart, gate1] = await Promise.all([
-    fetchYahooChartSingle(sym, "10y", "1d").then(r => r || fetchYahooChartSingle(sym, "5y", "1d")),
-    fetchYahooChartSingle(sym, "2d", "1m"),
-    sharedNiftyBanner ? Promise.resolve(null) : fetchYahooChartSingle("^NSEI", "2d", "1m"),
+    fetchYahooChartSingle(sym, "5y", "1d").then(r => r || fetchYahooChartSingle(sym, "2y", "1d")).then(r => r || fetchYahooChartSingle(sym, "1y", "1d")),
+    fetchYahooChartSingle(sym, "2d", "5m").then(r => r || fetchYahooChartSingle(sym, "5d", "1d")),
+    sharedNiftyBanner ? Promise.resolve(null) : fetchYahooChartSingle("^NSEI", "2d", "5m"),
     precomputedGate1 ? Promise.resolve(precomputedGate1) : checkGate1GlobalNews(sym, companyName)
   ]);
 
@@ -821,6 +838,10 @@ export function buildTelegramMessage(a, alertNum) {
     ? "Gate 1+2 Passed"
     : "Gate 1 News Alert";
 
+  const dealBadgeLine = a.gate1?.hasDealOrPromoter
+    ? [`🏦 <b>BADGE: BULK / BLOCK DEAL &amp; PROMOTER BUYING DETECTED</b> (${a.gate1.dealTriggers.join(", ")})`]
+    : [];
+
   const g2LineIcon = a.gate2Pass ? "✅ Gate 2 Pass" : "🔴 Gate 2 Fail";
   const g3LineIcon = a.gate3Pass ? "✅ Gate 3 Pass" : "🔴 Gate 3 Fail";
 
@@ -828,7 +849,8 @@ export function buildTelegramMessage(a, alertNum) {
     .map(it => {
       const safeTitle = it.headline.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
       const link = it.link?.startsWith("http") ? it.link : nseLink;
-      return `    🟢 [${it.dayTag} | ${it.channel}] <a href="${link}">${safeTitle}</a> [${it.tsIst}]`;
+      const itemIcon = it.isDealOrPromoter ? "🏦" : "🟢";
+      return `    ${itemIcon} [${it.dayTag} | ${it.channel}] <a href="${link}">${safeTitle}</a> [${it.tsIst}]`;
     })
     .join(NL);
 
@@ -861,6 +883,7 @@ export function buildTelegramMessage(a, alertNum) {
     `📉 Alert #${alertNum} Today (${chCount}/42 News Channels) | ${a.niftyBanner}`,
     ``,
     `${g1Top} | ${g2Top} | ${g3Top} (${statusTag})`,
+    ...dealBadgeLine,
     `🔻 [-${a.fallPct}% Low] | ${liveInd} Live Price: ₹${fmt(a.currentPrice)} (${pctSign}${a.pctToday}% today) [24/7 Live Feed]`,
     `• <b>${a.symbol}</b> (${pctSign}${a.pctToday}% today) | Live: ₹${fmt(a.currentPrice)}`,
     `  ${a.gate1.passed ? "✅ Gate 1 Pass" : "🔴 Gate 1 Fail"} (Event / Good News - ${chCount} Channel(s) - Today & Yesterday):`,
