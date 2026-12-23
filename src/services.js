@@ -130,25 +130,25 @@ export function extractLatest24x7Price(chartResult, fallbackClose = 0) {
   };
 }
 
-export async function fetchYahooBulk(syms) {
+
 export async function fetchYahooBulk(syms) {
   if (!syms || !syms.length) return { quotes: [], errors: [] };
   const host = ["query1", "finance", "yahoo", "com"].join(".");
   const quotes = [];
   const errors = [];
 
-  // Split into chunks of 100 symbols (300 stocks = only 3 HTTP requests)
   for (let i = 0; i < syms.length; i += 100) {
     const chunk = syms.slice(i, i + 100);
     const tickers = chunk.map(s => (s.startsWith("^") ? s : `${s}.NS`)).join(",");
-    const url = `https://${host}/v7/finance/quote?symbols=${encodeURIComponent(tickers)}`;
+    const url = `https://${host}/v7/finance/quote?symbols=${encodeURIComponent(tickers)}&_t=${Date.now()}`;
 
     try {
       const res = await fetch(url, {
         headers: {
           ...HEADERS,
-          "Cache-Control": "no-cache"
-        }
+          "Cache-Control": "no-cache, no-store"
+        },
+        cf: { cacheTtl: 0, cacheEverything: false }
       });
 
       if (!res.ok) {
@@ -161,20 +161,30 @@ export async function fetchYahooBulk(syms) {
 
       for (const q of results) {
         const rawSym = String(q.symbol || "").replace(/\.NS$/i, "").toUpperCase();
-        const price = Number(q.regularMarketPrice || 0);
-        const prevClose = Number(q.regularMarketPreviousClose || price);
+        const regPrice = Number(q.regularMarketPrice || 0);
+        const postPrice = Number(q.postMarketPrice || 0);
+        const prePrice = Number(q.preMarketPrice || 0);
+        const price = postPrice > 0 ? postPrice : prePrice > 0 ? prePrice : regPrice;
+
+        const prevClose = Number(q.regularMarketPreviousClose || regPrice || price);
         if (!rawSym || price <= 0) continue;
 
         const diff = Number((price - prevClose).toFixed(2));
-        const pct = prevClose > 0 ? Number(((diff / prevClose) * 100).toFixed(2)) : 0;
-        const dayHigh = Number(q.regularMarketDayHigh || price);
-        const dayLow = Number(q.regularMarketDayLow || price);
+        const pct =
+          prevClose > 0
+            ? Number(((diff / prevClose) * 100).toFixed(2))
+            : Number(Number(q.regularMarketChangePercent || 0).toFixed(2));
+
+        const dayHigh = Math.max(Number(q.regularMarketDayHigh || price), price);
+        const rawLow = Number(q.regularMarketDayLow || price);
+        const dayLow = rawLow > 0 ? Math.min(rawLow, price) : price;
 
         quotes.push({
           symbol: rawSym,
           price: Number(price.toFixed(2)),
           diff,
           pct,
+          marketState: q.marketState || "CLOSED",
           high: Number(dayHigh.toFixed(2)),
           low: Number(dayLow.toFixed(2)),
           highCurr: Math.max(0, Number((dayHigh - price).toFixed(2))),
@@ -188,6 +198,7 @@ export async function fetchYahooBulk(syms) {
 
   return { quotes, errors };
 }
+
 
 
 export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, companyName) {
