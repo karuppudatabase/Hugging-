@@ -199,13 +199,16 @@ async function fetchYahooBulk(syms) {
   const limitedSyms = syms.slice(0, 25);
   const settled = await Promise.all(
     limitedSyms.map(async sym => {
-      const r = await fetchYahooChartSingle(sym, "2d", "1d");
+      const r = await fetchYahooChartSingle(sym, "5d", "1d");
       if (!r) return null;
       const meta = r.meta || {};
       const quote = r.indicators?.quote?.[0] || {};
       const price = Number(meta.regularMarketPrice || 0);
       if (price <= 0) return null;
-      const prev = Number(meta.chartPreviousClose || meta.previousClose || price);
+      const closes = (quote.close || []).filter(v => typeof v === "number" && v > 0);
+      const prev = closes.length >= 2
+        ? closes[closes.length - 2]
+        : Number(meta.previousClose || meta.chartPreviousClose || price);
       const highs = (quote.high || []).filter(v => typeof v === "number" && v > 0);
       const lows = (quote.low || []).filter(v => typeof v === "number" && v > 0);
       const high = Math.max(highs.length ? highs[highs.length - 1] : price, Number(meta.regularMarketDayHigh || 0), price);
@@ -319,7 +322,7 @@ async function analyzeFull3Gate(sym, sharedNiftyBanner = null) {
   const [maxChart, intraChart, niftyChart, gate1] = await Promise.all([
     fetchYahooChartSingle(sym, "max", "1d"),
     fetchYahooChartSingle(sym, "2d", "1m"),
-    sharedNiftyBanner ? Promise.resolve(null) : fetchYahooChartSingle("^NSEI", "2d", "1d"),
+    sharedNiftyBanner ? Promise.resolve(null) : fetchYahooChartSingle("^NSEI", "5d", "1d"),
     checkGate1News(sym)
   ]);
 
@@ -350,7 +353,9 @@ async function analyzeFull3Gate(sym, sharedNiftyBanner = null) {
   if (valid.length < 2) return { passed: false, reason: "Insufficient bars" };
 
   const currentPrice = Number(meta.regularMarketPrice || valid[valid.length - 1].c);
-  const prevClose = Number(meta.chartPreviousClose || meta.previousClose || valid[valid.length - 2].c);
+  const prevClose = valid.length >= 2
+    ? valid[valid.length - 2].c
+    : Number(meta.previousClose || currentPrice);
   const pctToday = prevClose > 0 ? Number((((currentPrice - prevClose) / prevClose) * 100).toFixed(2)) : 0;
 
   const listPrice = Number(valid[0].o.toFixed(2));
@@ -450,7 +455,10 @@ async function analyzeFull3Gate(sym, sharedNiftyBanner = null) {
   let niftyBanner = sharedNiftyBanner || "🟡 Nifty 50: Neutral";
   if (!sharedNiftyBanner && niftyChart?.meta?.regularMarketPrice) {
     const np = Number(niftyChart.meta.regularMarketPrice);
-    const npc = Number(niftyChart.meta.chartPreviousClose || np);
+    const nCloses = (niftyChart.indicators?.quote?.[0]?.close || []).filter(v => typeof v === "number" && v > 0);
+    const npc = nCloses.length >= 2
+      ? nCloses[nCloses.length - 2]
+      : Number(niftyChart.meta.previousClose || niftyChart.meta.chartPreviousClose || np);
     const npct = npc > 0 ? (((np - npc) / npc) * 100).toFixed(2) : "0.00";
     const nIcon = Number(npct) >= 0 ? "🟢" : "🔴";
     niftyBanner = `${nIcon} Nifty 50: ${np.toLocaleString("en-IN", { maximumFractionDigits: 1 })} (${Number(npct) >= 0 ? "+" : ""}${npct}%)`;
@@ -606,10 +614,13 @@ async function runBackgroundCronScan(env) {
     }
 
     let sharedNiftyBanner = "🟡 Nifty 50: Neutral";
-    const niftyChart = await fetchYahooChartSingle("^NSEI", "2d", "1d");
+    const niftyChart = await fetchYahooChartSingle("^NSEI", "5d", "1d");
     if (niftyChart?.meta?.regularMarketPrice) {
       const np = Number(niftyChart.meta.regularMarketPrice);
-      const npc = Number(niftyChart.meta.chartPreviousClose || np);
+      const nCloses = (niftyChart.indicators?.quote?.[0]?.close || []).filter(v => typeof v === "number" && v > 0);
+      const npc = nCloses.length >= 2
+        ? nCloses[nCloses.length - 2]
+        : Number(niftyChart.meta.previousClose || niftyChart.meta.chartPreviousClose || np);
       const npct = npc > 0 ? (((np - npc) / npc) * 100).toFixed(2) : "0.00";
       const nIcon = Number(npct) >= 0 ? "🟢" : "🔴";
       sharedNiftyBanner = `${nIcon} Nifty 50: ${np.toLocaleString("en-IN", { maximumFractionDigits: 1 })} (${Number(npct) >= 0 ? "+" : ""}${npct}%)`;
@@ -659,6 +670,10 @@ async function handleFetch(request, env) {
     const reqUrl = new URL(request.url);
     if (request.method === "OPTIONS") {
       return new Response(null, { headers: CORS_HEADERS });
+    }
+
+    if (reqUrl.pathname === "/worker.js" || reqUrl.pathname.startsWith("/wrangler")) {
+      return new Response("Not Found", { status: 404, headers: CORS_HEADERS });
     }
 
     if (reqUrl.pathname === "/api/symbols") {
