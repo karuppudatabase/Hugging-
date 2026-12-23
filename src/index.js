@@ -14,7 +14,7 @@ function getTodayIstStr() {
 
 function isLiveNseMarketHours() {
   const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
-  const day = istNow.getUTCDay(); // 0 = Sun, 6 = Sat
+  const day = istNow.getUTCDay();
   if (day === 0 || day === 6) return false;
   const mins = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
   return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 30;

@@ -1,222 +1,91 @@
-import { CORS_HEADERS, MIN_TODAY_GAIN_PCT } from "./config.js";
-import {
-  getNseEntries,
-  fetchYahooBulk,
-  analyzeFull3Gate,
-  buildTelegramMessage
-} from "./services.js";
-
-const memoryAlertCache = new Map();
-
-function getTodayIstStr() {
-  return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+export function formatDateDmy(tsSec) {
+  const d = new Date(tsSec * 1000 + 5.5 * 3600 * 1000);
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  const mmm = months[d.getUTCMonth()];
+  const yyyy = d.getUTCFullYear();
+  return `${dd} ${mmm} ${yyyy}`;
 }
 
-async function tgApi(env, method, payload = null) {
-  const token = env.TELEGRAM_BOT_TOKEN;
-  if (!token) return { ok: false, error: "Missing TELEGRAM_BOT_TOKEN" };
-  const tgHost = ["api", "telegram", "org"].join(".");
-  const url = `https://${tgHost}/bot${token}/${method}`;
-  const opts = payload
-    ? {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      }
-    : { method: "GET" };
-  const res = await fetch(url, opts);
-  return await res.json();
+export function formatIstFull(dateObj) {
+  return (
+    dateObj
+      .toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true
+      })
+      .replace(",", "") + " IST"
+  );
 }
 
-async function getAlertedState(env) {
-  const todayTag = `ALERTED_${getTodayIstStr()}`;
-  const fallbackSet = memoryAlertCache.get(todayTag) || new Set();
-
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
-    return { todayTag, set: fallbackSet, messageId: null };
+export function calcWilderRsi(closes, period = 14) {
+  if (closes.length <= period) return null;
+  let avgGain = 0;
+  let avgLoss = 0;
+  for (let i = 1; i <= period; i++) {
+    const diff = closes[i] - closes[i - 1];
+    if (diff >= 0) avgGain += diff;
+    else avgLoss -= diff;
   }
-
-  try {
-    const chatInfo = await tgApi(env, "getChat", { chat_id: env.TELEGRAM_CHAT_ID });
-    const pinned = chatInfo?.result?.pinned_message;
-    const pinnedText = pinned?.text || "";
-
-    if (pinnedText.startsWith(todayTag)) {
-      const syms = pinnedText
-        .replace(todayTag, "")
-        .split(/[\s,]+/)
-        .map(s => s.trim().toUpperCase())
-        .filter(Boolean);
-      const merged = new Set([...fallbackSet, ...syms]);
-      memoryAlertCache.set(todayTag, merged);
-      return { todayTag, set: merged, messageId: pinned.message_id };
-    }
-  } catch (e) {}
-
-  return { todayTag, set: fallbackSet, messageId: null };
+  avgGain /= period;
+  avgLoss /= period;
+  for (let i = period + 1; i < closes.length; i++) {
+    const diff = closes[i] - closes[i - 1];
+    const gain = diff >= 0 ? diff : 0;
+    const loss = diff < 0 ? -diff : 0;
+    avgGain = (avgGain * (period - 1) + gain) / period;
+    avgLoss = (avgLoss * (period - 1) + loss) / period;
+  }
+  if (avgLoss === 0) return 100.0;
+  const rs = avgGain / avgLoss;
+  return Number((100 - 100 / (1 + rs)).toFixed(1));
 }
 
-async function saveAlertedState(env, state) {
-  memoryAlertCache.set(state.todayTag, state.set);
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
-
-  const listStr = [...state.set].join(", ");
-  const text = `${state.todayTag}\n${listStr || "NONE"}`.slice(0, 4000);
-
-  try {
-    if (state.messageId) {
-      await tgApi(env, "editMessageText", {
-        chat_id: env.TELEGRAM_CHAT_ID,
-        message_id: state.messageId,
-        text
-      });
-    } else {
-      const sent = await tgApi(env, "sendMessage", {
-        chat_id: env.TELEGRAM_CHAT_ID,
-        text,
-        disable_notification: true
-      });
-      if (sent?.ok && sent.result?.message_id) {
-        state.messageId = sent.result.message_id;
-        await tgApi(env, "pinChatMessage", {
-          chat_id: env.TELEGRAM_CHAT_ID,
-          message_id: state.messageId,
-          disable_notification: true
-        });
-      }
-    }
-  } catch (e) {}
+export function escapeRegExpSafe(str) {
+  const specials = ".*+?^${}()|[]\\";
+  let out = "";
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    out += specials.includes(ch) ? "\\" + ch : ch;
+  }
+  return out;
 }
 
-async function sendTelegram(env, text) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
-    return { ok: false, error: "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in Cloudflare Secrets" };
-  }
-  try {
-    return await tgApi(env, "sendMessage", {
-      chat_id: env.TELEGRAM_CHAT_ID,
-      text: text.slice(0, 4096),
-      parse_mode: "HTML",
-      disable_web_page_preview: true
-    });
-  } catch (e) {
-    return { ok: false, error: String(e) };
-  }
+export function hasWordMatch(text, keyword) {
+  if (!text || !keyword) return false;
+  const escaped = escapeRegExpSafe(String(keyword).trim());
+  if (!escaped) return false;
+  const regex = new RegExp(`(?:^|[^A-Z0-9])${escaped}(?:$|[^A-Z0-9])`, "i");
+  return regex.test(String(text));
 }
 
-async function runMinuteBatchScan(env) {
-  const entries = await getNseEntries();
-  if (!entries.length) return { scanned: 0, alertsSent: 0 };
-
-  const BATCH_SIZE = 300;
-  const totalSlices = Math.ceil(entries.length / BATCH_SIZE);
-  const sliceIndex = Math.floor(Date.now() / 60000) % totalSlices;
-  const start = sliceIndex * BATCH_SIZE;
-  const batch = entries.slice(start, start + BATCH_SIZE);
-
-  const { quotes, errors } = await fetchYahooBulk(batch.map(e => e.symbol));
-  const movers = quotes
-    .filter(q => q.pct >= MIN_TODAY_GAIN_PCT)
-    .sort((a, b) => b.pct - a.pct);
-
-  const alertedState = await getAlertedState(env);
-  let alertsSent = 0;
-  let stateChanged = false;
-  const moverDiagnostics = [];
-
-  // Cap deep 3-gate checks at 6 top movers per minute to stay well within Cloudflare subrequest limits
-  const candidates = movers.filter(m => !alertedState.set.has(m.symbol)).slice(0, 6);
-
-  for (const m of candidates) {
-    const entry = batch.find(e => e.symbol === m.symbol);
-    const result = await analyzeFull3Gate(m.symbol, entry?.name || "");
-
-    if (result.all3Passed) {
-      alertedState.set.add(m.symbol);
-      stateChanged = true;
-      const msg = buildTelegramMessage(result, alertedState.set.size);
-      await sendTelegram(env, msg);
-      alertsSent++;
-      moverDiagnostics.push({ symbol: m.symbol, pct: m.pct, status: "SENT" });
-    } else {
-      moverDiagnostics.push({
-        symbol: m.symbol,
-        pct: m.pct,
-        status: "REJECTED",
-        reasons: result.reject_reasons
-      });
-    }
-  }
-
-  if (stateChanged) {
-    await saveAlertedState(env, alertedState);
-  }
-
-  return {
-    slice: `${sliceIndex + 1}/${totalSlices}`,
-    scanned: batch.length,
-    quotesFetched: quotes.length,
-    moversFound: movers.length,
-    deepChecked: candidates.length,
-    alertsSent,
-    alertedTodayCount: alertedState.set.size,
-    quoteErrors: errors.length ? errors : undefined,
-    diagnostics: moverDiagnostics
-  };
+export function cleanCompanyName(rawName) {
+  return String(rawName || "")
+    .toUpperCase()
+    .replace(/"/g, "")
+    .replace(/\b(LIMITED|LTD|INDIA|PVT|PRIVATE|INDUSTRIES|CORP|CORPORATION)\b/g, "")
+    .replace(/[^A-Z0-9 ]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
-export default {
-  async fetch(request, env, ctx) {
-    if (request.method === "OPTIONS") {
-      return new Response(null, { headers: CORS_HEADERS });
-    }
-
-    const url = new URL(request.url);
-
-    if (url.pathname === "/api/test-telegram") {
-      const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
-      if (sym) {
-        const entries = await getNseEntries();
-        const found = entries.find(e => e.symbol === sym);
-        const result = await analyzeFull3Gate(sym, found?.name || "");
-        const msg = buildTelegramMessage(result, 1);
-        const tgRes = await sendTelegram(env, msg);
-        return Response.json({ symbol: sym, telegram: tgRes }, { headers: CORS_HEADERS });
-      }
-
-      const testMsg = `✅ <b>NSE 3-Gate Screener Connected!</b>\nTime: ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST`;
-      const tgRes = await sendTelegram(env, testMsg);
-      return Response.json({ telegram: tgRes }, { headers: CORS_HEADERS });
-    }
-
-    if (url.pathname === "/api/analyze-3gate") {
-      const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
-      if (!sym) {
-        return Response.json({ error: "Missing sym parameter" }, { status: 400, headers: CORS_HEADERS });
-      }
-      const entries = await getNseEntries();
-      const found = entries.find(e => e.symbol === sym);
-      const result = await analyzeFull3Gate(sym, found?.name || "");
-      return Response.json(result, { headers: CORS_HEADERS });
-    }
-
-    if (url.pathname === "/api/scan-news") {
-      const summary = await runMinuteBatchScan(env);
-      return Response.json({ status: "ok", ...summary }, { headers: CORS_HEADERS });
-    }
-
-    return Response.json(
-      {
-        status: "ok",
-        mode: "Telegram Background Screener (300 stocks/min + Pinned State)",
-        cron: "Every 1 minute (* * * * *)",
-        endpoints: ["/api/test-telegram", "/api/analyze-3gate", "/api/scan-news"]
-      },
-      { headers: CORS_HEADERS }
-    );
-  },
-
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(runMinuteBatchScan(env));
-  }
-};
+export function extractXmlTag(block, tag) {
+  const openTag = `<${tag}`;
+  const closeTag = `</${tag}>`;
+  const s = block.indexOf(openTag);
+  if (s === -1) return "";
+  const gt = block.indexOf(">", s);
+  if (gt === -1) return "";
+  const e = block.indexOf(closeTag, gt + 1);
+  if (e === -1) return "";
+  return block
+    .slice(gt + 1, e)
+    .split("<![CDATA[").join("")
+    .split("]]>").join("")
+    .trim();
+}
