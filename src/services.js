@@ -130,25 +130,132 @@ export function extractLatest24x7Price(chartResult, fallbackClose = 0) {
   };
 }
 
+let cachedYahooAuth = { cookie: "", crumb: "", expiresAt: 0 };
+
+async function getYahooAuth(forceRefresh = false) {
+  if (!forceRefresh && cachedYahooAuth.crumb && Date.now() < cachedYahooAuth.expiresAt) {
+    return cachedYahooAuth;
+  }
+
+  try {
+    const fcRes = await fetch("https://fc.yahoo.com", {
+      headers: {
+        "User-Agent": HEADERS["User-Agent"],
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+      },
+      redirect: "manual"
+    });
+
+    const rawSetCookie = fcRes.headers.get("set-cookie") || "";
+    const cookie = rawSetCookie
+      .split(/,(?=[^;]+=[^;]+)/)
+      .map(c => c.split(";")[0].trim())
+      .filter(Boolean)
+      .join("; ");
+
+    if (!cookie) return { cookie: "", crumb: "", expiresAt: 0 };
+
+    const crumbRes = await fetch("https://query1.finance.yahoo.com/v1/test/getcrumb", {
+      headers: {
+        "User-Agent": HEADERS["User-Agent"],
+        "Cookie": cookie,
+        "Accept": "text/plain,*/*"
+      }
+    });
+
+    if (!crumbRes.ok) return { cookie: "", crumb: "", expiresAt: 0 };
+    const crumb = (await crumbRes.text()).trim();
+
+    if (crumb && !crumb.includes("<")) {
+      cachedYahooAuth = {
+        cookie,
+        crumb,
+        expiresAt: Date.now() + 25 * 60 * 1000
+      };
+      return cachedYahooAuth;
+    }
+  } catch (e) {}
+
+  return { cookie: "", crumb: "", expiresAt: 0 };
+}
+
+async function fetchYahooChartBatchFallback(syms, errors) {
+  const quotes = [];
+  const sampleSyms = syms.slice(0, 35);
+
+  const settled = await Promise.all(
+    sampleSyms.map(async sym => {
+      const r = await fetchYahooChartSingle(sym, "2d", "1d");
+      if (!r || !r.meta) return null;
+      const meta = r.meta;
+      const price = Number(meta.regularMarketPrice || 0);
+      const prevClose = Number(meta.chartPreviousClose || meta.previousClose || price);
+      if (price <= 0) return null;
+
+      const diff = Number((price - prevClose).toFixed(2));
+      const pct = prevClose > 0 ? Number(((diff / prevClose) * 100).toFixed(2)) : 0;
+      const dayHigh = Math.max(Number(meta.regularMarketDayHigh || price), price);
+      const rawLow = Number(meta.regularMarketDayLow || price);
+      const dayLow = rawLow > 0 ? Math.min(rawLow, price) : price;
+
+      return {
+        symbol: sym,
+        price: Number(price.toFixed(2)),
+        diff,
+        pct,
+        marketState: "CHART_FALLBACK",
+        high: Number(dayHigh.toFixed(2)),
+        low: Number(dayLow.toFixed(2)),
+        highCurr: Math.max(0, Number((dayHigh - price).toFixed(2))),
+        currLow: Math.max(0, Number((price - dayLow).toFixed(2)))
+      };
+    })
+  );
+
+  for (const item of settled) {
+    if (item) quotes.push(item);
+  }
+  if (quotes.length > 0) {
+    errors.push(`Used v8 chart fallback (${quotes.length}/${sampleSyms.length} quotes) because v7 returned 401`);
+  }
+  return { quotes, errors };
+}
+
 export async function fetchYahooBulk(syms) {
   if (!syms || !syms.length) return { quotes: [], errors: [] };
   const host = ["query1", "finance", "yahoo", "com"].join(".");
   const quotes = [];
   const errors = [];
 
+  let auth = await getYahooAuth(false);
+
   for (let i = 0; i < syms.length; i += 100) {
     const chunk = syms.slice(i, i + 100);
     const tickers = chunk.map(s => (s.startsWith("^") ? s : `${s}.NS`)).join(",");
-    const url = `https://${host}/v7/finance/quote?symbols=${encodeURIComponent(tickers)}&_t=${Date.now()}`;
 
-    try {
-      const res = await fetch(url, {
-        headers: {
-          ...HEADERS,
-          "Cache-Control": "no-cache, no-store"
-        },
+    const fetchChunk = async currentAuth => {
+      const crumbParam = currentAuth.crumb ? `&crumb=${encodeURIComponent(currentAuth.crumb)}` : "";
+      const url = `https://${host}/v7/finance/quote?symbols=${encodeURIComponent(tickers)}${crumbParam}&_t=${Date.now()}`;
+      const reqHeaders = {
+        ...HEADERS,
+        "Cache-Control": "no-cache, no-store"
+      };
+      if (currentAuth.cookie) {
+        reqHeaders["Cookie"] = currentAuth.cookie;
+      }
+      return await fetch(url, {
+        headers: reqHeaders,
         cf: { cacheTtl: 0, cacheEverything: false }
       });
+    };
+
+    try {
+      let res = await fetchChunk(auth);
+
+      if (res.status === 401 || res.status === 403) {
+        auth = await getYahooAuth(true);
+        res = await fetchChunk(auth);
+      }
 
       if (!res.ok) {
         errors.push(`HTTP ${res.status}`);
@@ -193,6 +300,10 @@ export async function fetchYahooBulk(syms) {
     } catch (e) {
       errors.push(String(e));
     }
+  }
+
+  if (quotes.length === 0) {
+    return await fetchYahooChartBatchFallback(syms, errors);
   }
 
   return { quotes, errors };
