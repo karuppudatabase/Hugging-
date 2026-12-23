@@ -115,8 +115,7 @@ async function getNseSymbolsList() {
     });
     if (res.ok) {
       const text = await res.text();
-      const lines = text.split(/?
-/);
+      const lines = text.split(new RegExp("\r?\n"));
       const symbols = [];
       for (let i = 1; i < lines.length; i++) {
         const cols = lines[i].split(",");
@@ -231,6 +230,13 @@ async function checkGate1News(sym) {
   const seen = new Set();
   const channels = new Set();
 
+  const itemRegex = new RegExp("<item>[\s\S]*?<\/item>", "g");
+  const titleRegex = new RegExp("<title>([\s\S]*?)<\/title>");
+  const linkRegex = new RegExp("<link>([\s\S]*?)<\/link>");
+  const pubRegex = new RegExp("<pubDate>([\s\S]*?)<\/pubDate>");
+  const cdataRegex = new RegExp("<!\[CDATA\[|\]\]>", "g");
+  const escapeRegex = new RegExp("[.*+?^${}()|[\]\\]", "g");
+
   for (const q of queries) {
     if (matched.length >= 3) break;
     try {
@@ -238,14 +244,14 @@ async function checkGate1News(sym) {
       const res = await fetch(rssUrl, { headers: HEADERS });
       if (!res.ok) continue;
       const xml = await res.text();
-      const itemBlocks = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+      const itemBlocks = xml.match(itemRegex) || [];
 
       for (const block of itemBlocks) {
         if (matched.length >= 3) break;
-        const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/);
-        const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/);
-        const pubMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
-        const titleRaw = (titleMatch ? titleMatch[1] : "").replace(/<!\[CDATA\[|\]\]>/g, "").trim();
+        const titleMatch = block.match(titleRegex);
+        const linkMatch = block.match(linkRegex);
+        const pubMatch = block.match(pubRegex);
+        const titleRaw = (titleMatch ? titleMatch[1] : "").replace(cdataRegex, "").trim();
         const linkRaw = (linkMatch ? linkMatch[1] : "").trim();
         const pubRaw = (pubMatch ? pubMatch[1] : "").trim();
         if (!titleRaw || !pubRaw) continue;
@@ -265,7 +271,7 @@ async function checkGate1News(sym) {
         }
 
         const upper = headline.toUpperCase();
-        const escapedSym = sym.replace(/[.*+?^${}()|[\]\]/g, "\$&");
+        const escapedSym = sym.replace(escapeRegex, "\$&");
         const symRegex = new RegExp(`(?:^|[^A-Z0-9])${escapedSym}(?:$|[^A-Z0-9])`);
         if (!symRegex.test(upper)) continue;
         if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
@@ -553,7 +559,6 @@ async function runBackgroundCronScan(env) {
     const allSyms = await getNseSymbolsList();
     if (!allSyms.length) return { status: "error", reason: "Empty NSE symbol list" };
 
-    // Keep slice small (25 symbols) so even fallback chart calls stay well under Cloudflare's 50-subrequest limit
     const sliceSize = 25;
     const totalSlices = Math.ceil(allSyms.length / sliceSize);
     const minuteIdx = Math.floor(Date.now() / 60000);
