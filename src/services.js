@@ -6,8 +6,19 @@ import {
 } from "./config.js";
 import {
   formatDateDmy, formatIstFull, calcWilderRsi,
-  escapeRegExpSafe, cleanCompanyName, extractXmlTag
+  escapeRegExpSafe, hasWordMatch, cleanCompanyName, extractXmlTag
 } from "./utils.js";
+
+function decodeXmlEntities(str) {
+  return String(str || "")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .trim();
+}
 
 export async function getNseEntries() {
   try {
@@ -41,12 +52,18 @@ export async function getNseEntries() {
   return [...FALLBACK_ENTRIES].sort((a, b) => a.symbol.localeCompare(b.symbol));
 }
 
-export async function fetchYahooChartSingle(sym, range = "2d", interval = "1d") {
+export async function fetchYahooChartSingle(sym, range = "2d", interval = "1m") {
   try {
     const host = ["query2", "finance", "yahoo", "com"].join(".");
     const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
-    const url = `https://${host}/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${interval}&range=${range}&includePrePost=true`;
-    const res = await fetch(url, { headers: HEADERS });
+    const url = `https://${host}/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${interval}&range=${range}&includePrePost=true&_t=${Date.now()}`;
+    const res = await fetch(url, {
+      headers: {
+        ...HEADERS,
+        "Cache-Control": "no-cache, no-store"
+      },
+      cf: { cacheTtl: 0, cacheEverything: false }
+    });
     if (!res.ok) return null;
     const json = await res.json();
     return json?.chart?.result?.[0] || null;
@@ -55,42 +72,62 @@ export async function fetchYahooChartSingle(sym, range = "2d", interval = "1d") 
   }
 }
 
-async function fetchYahooBulkChunk(syms) {
-  if (!syms || !syms.length) return [];
-  try {
-    const host = ["query1", "finance", "yahoo", "com"].join(".");
-    const tickers = syms.map(s => `${s}.NS`).join(",");
-    const url = `https://${host}/v7/finance/quote?symbols=${encodeURIComponent(tickers)}`;
-    const res = await fetch(url, { headers: HEADERS });
-    if (res.ok) {
-      const json = await res.json();
-      const list = json?.quoteResponse?.result || [];
-      const quotes = [];
-      for (const item of list) {
-        const sym = String(item.symbol || "").replace(/\.NS$/i, "").toUpperCase();
-        const price = Number(item.regularMarketPrice || 0);
-        if (!sym || price <= 0) continue;
-        const prev = Number(item.regularMarketPreviousClose || price);
-        const high = Math.max(Number(item.regularMarketDayHigh || price), price);
-        const lowRaw = Number(item.regularMarketDayLow || price);
-        const low = lowRaw > 0 ? Math.min(lowRaw, price) : price;
-        const diff = price - prev;
-        const pct = prev > 0 ? (diff / prev) * 100 : 0;
-        quotes.push({
-          symbol: sym,
-          price,
-          diff,
-          pct,
-          high,
-          low,
-          highCurr: Math.max(0, high - price),
-          currLow: Math.max(0, price - low)
-        });
-      }
-      if (quotes.length > 0) return quotes;
+export function extractLatest24x7Price(chartResult, fallbackClose = 0) {
+  if (!chartResult) {
+    return {
+      price: fallbackClose,
+      prevClose: fallbackClose,
+      dayHigh: fallbackClose,
+      dayLow: fallbackClose
+    };
+  }
+
+  const meta = chartResult.meta || {};
+  const ts = chartResult.timestamp || [];
+  const quote = chartResult.indicators?.quote?.[0] || {};
+  const closes = quote.close || [];
+  const highs = quote.high || [];
+  const lows = quote.low || [];
+
+  let lastCandlePrice = 0;
+  let lastCandleTs = 0;
+  for (let i = closes.length - 1; i >= 0; i--) {
+    if (typeof closes[i] === "number" && closes[i] > 0) {
+      lastCandlePrice = closes[i];
+      lastCandleTs = ts[i] || 0;
+      break;
     }
-  } catch (e) {}
-  return [];
+  }
+
+  const metaPrice = Number(meta.regularMarketPrice || 0);
+  const metaTs = Number(meta.regularMarketTime || 0);
+
+  let livePrice = metaPrice > 0 ? metaPrice : lastCandlePrice;
+  if (lastCandlePrice > 0 && lastCandleTs >= metaTs) {
+    livePrice = lastCandlePrice;
+  }
+  if (livePrice <= 0) livePrice = fallbackClose;
+
+  const prevClose = Number(
+    (meta.chartPreviousClose || meta.previousClose || fallbackClose || livePrice).toFixed(2)
+  );
+
+  const validHighs = highs.filter(v => typeof v === "number" && v > 0);
+  const validLows = lows.filter(v => typeof v === "number" && v > 0);
+  const dayHigh = Math.max(
+    validHighs.length ? Math.max(...validHighs) : livePrice,
+    Number(meta.regularMarketDayHigh || 0),
+    livePrice
+  );
+  const rawLow = validLows.length ? Math.min(...validLows) : Number(meta.regularMarketDayLow || livePrice);
+  const dayLow = rawLow > 0 ? Math.min(rawLow, livePrice) : livePrice;
+
+  return {
+    price: Number(livePrice.toFixed(2)),
+    prevClose,
+    dayHigh: Number(dayHigh.toFixed(2)),
+    dayLow: Number(dayLow.toFixed(2))
+  };
 }
 
 export async function fetchYahooBulk(syms) {
@@ -123,7 +160,6 @@ export async function fetchYahooBulk(syms) {
   return { quotes: settled.filter(Boolean), errors: [] };
 }
 
-
 export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, companyName) {
   if (NON_INDIAN_EXCHANGE_KEYWORDS.some(badEx => upperHeadline.includes(badEx))) {
     return false;
@@ -134,16 +170,16 @@ export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, compan
     return false;
   }
 
-  let entityMatched = new RegExp(`(?:^|[^A-Z0-9])${escapedSym}(?:$|[^A-Z0-9])`).test(upperHeadline);
+  let entityMatched = hasWordMatch(upperHeadline, sym);
   if (!entityMatched && companyName && companyName.length >= 4) {
     const words = companyName.split(" ").filter(w => w.length >= 3);
     const shortName2 = words.slice(0, 2).join(" ");
     const shortName1 = words[0] || "";
     if (shortName2.length >= 4) {
-      entityMatched = new RegExp(`(?:^|[^A-Z0-9])${escapeRegExpSafe(shortName2)}(?:$|[^A-Z0-9])`).test(upperHeadline);
+      entityMatched = hasWordMatch(upperHeadline, shortName2);
     }
     if (!entityMatched && shortName1.length >= 5) {
-      entityMatched = new RegExp(`(?:^|[^A-Z0-9])${escapeRegExpSafe(shortName1)}(?:$|[^A-Z0-9])`).test(upperHeadline);
+      entityMatched = hasWordMatch(upperHeadline, shortName1);
     }
   }
   if (!entityMatched) return false;
@@ -151,9 +187,7 @@ export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, compan
   const isIndianChannel = INDIAN_NEWS_DOMAINS.some(src => upperChannel.includes(src));
   const hasIndianContext =
     upperHeadline.includes("₹") ||
-    INDIAN_CONTEXT_KEYWORDS.some(kw =>
-      new RegExp(`(?:^|[^A-Z0-9])${escapeRegExpSafe(kw)}(?:$|[^A-Z0-9])`).test(upperHeadline)
-    );
+    INDIAN_CONTEXT_KEYWORDS.some(kw => hasWordMatch(upperHeadline, kw));
 
   return isIndianChannel || hasIndianContext;
 }
@@ -164,7 +198,6 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
   const shortCo = companyName ? companyName.split(" ").slice(0, 2).join(" ") : "";
   const entityQuery = shortCo && shortCo !== sym ? `("${sym}" OR "${shortCo}")` : `"${sym}"`;
 
-  // Checks Today + Yesterday (rolling 48 hours)
   const cutoffMs = Date.now() - 48 * 3600 * 1000;
   const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
   const todayStr = nowIst.toISOString().slice(0, 10);
@@ -174,7 +207,6 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
   const channels = new Set();
   const debug = { feedStatuses: {}, rawItems: 0, sampleHeadlines: [] };
 
-  // Multiple targeted RSS feeds covering top Indian market channels
   const feeds = [
     {
       source: "bing_latest",
@@ -194,7 +226,6 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
     }
   ];
 
-  // Fetch all channel feeds in parallel
   const responses = await Promise.all(
     feeds.map(async feed => {
       try {
@@ -223,7 +254,7 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
       if (matched.length >= 6) break;
       const endIdx = parts[i].indexOf("</item>");
       const block = endIdx !== -1 ? parts[i].slice(0, endIdx) : parts[i];
-      const titleRaw = extractXmlTag(block, "title");
+      const titleRaw = decodeXmlEntities(extractXmlTag(block, "title"));
       const linkRaw = extractXmlTag(block, "link");
       const pubRaw = extractXmlTag(block, "pubDate");
       if (!titleRaw || !pubRaw) continue;
@@ -235,7 +266,6 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
       const pubDate = new Date(pubRaw);
       if (Number.isNaN(pubDate.getTime()) || pubDate.getTime() < cutoffMs) continue;
 
-      // Unwrap Bing redirect URL to get direct publisher link
       let cleanLink = linkRaw.replace(/&amp;/g, "&");
       try {
         const parsedLink = new URL(cleanLink);
@@ -246,18 +276,18 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
       } catch (e) {}
 
       let headline = titleRaw;
-      let channel =
+      let channel = decodeXmlEntities(
         extractXmlTag(block, "source") ||
         extractXmlTag(block, "News:Source") ||
-        (feed.source === "yahoo_in" ? "Yahoo Finance India" : "Indian Market News");
+        (feed.source === "yahoo_in" ? "Yahoo Finance India" : "Indian Market News")
+      );
 
-      if (titleRaw.includes(" - ")) {
+            if (titleRaw.includes(" - ")) {
         const idx = titleRaw.lastIndexOf(" - ");
         headline = titleRaw.slice(0, idx).trim();
         channel = titleRaw.slice(idx + 3).trim();
       }
 
-      // Fallback channel detection from cleanLink domain if generic
       if (channel === "Indian Market News" && cleanLink.startsWith("http")) {
         try {
           const host = new URL(cleanLink).hostname.replace(/^www\./, "");
@@ -269,8 +299,8 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
       if (feed.source !== "yahoo_in") {
         if (!isStrictlyIndianNseNews(upper, channel.toUpperCase(), sym, companyName)) continue;
       }
-      if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
-      if (!GOOD_NEWS_KEYWORDS.some(g => upper.includes(g))) continue;
+      if (BAD_NEWS_KEYWORDS.some(b => hasWordMatch(upper, b))) continue;
+      if (!GOOD_NEWS_KEYWORDS.some(g => hasWordMatch(upper, g))) continue;
 
       const key = `${channel.toUpperCase()}_${upper.slice(0, 50)}`;
       if (seen.has(key)) continue;
@@ -291,64 +321,12 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
 
   return { passed: matched.length > 0, items: matched, channels: [...channels], debug };
 }
-function extractLatest24x7Price(chartResult, fallbackClose = 0) {
-  if (!chartResult) return { price: fallbackClose, prevClose: fallbackClose, dayHigh: fallbackClose, dayLow: fallbackClose };
-
-  const meta = chartResult.meta || {};
-  const ts = chartResult.timestamp || [];
-  const quote = chartResult.indicators?.quote?.[0] || {};
-  const closes = quote.close || [];
-  const highs = quote.high || [];
-  const lows = quote.low || [];
-
-  let lastCandlePrice = 0;
-  let lastCandleTs = 0;
-  for (let i = closes.length - 1; i >= 0; i--) {
-    if (typeof closes[i] === "number" && closes[i] > 0) {
-      lastCandlePrice = closes[i];
-      lastCandleTs = ts[i] || 0;
-      break;
-    }
-  }
-
-  const metaPrice = Number(meta.regularMarketPrice || 0);
-  const metaTs = Number(meta.regularMarketTime || 0);
-
-  // Pick whichever tick is newer (1m candle vs regularMarketPrice)
-  let livePrice = metaPrice > 0 ? metaPrice : lastCandlePrice;
-  if (lastCandlePrice > 0 && lastCandleTs >= metaTs) {
-    livePrice = lastCandlePrice;
-  }
-  if (livePrice <= 0) livePrice = fallbackClose;
-
-  const prevClose = Number(
-    (meta.chartPreviousClose || meta.previousClose || fallbackClose || livePrice).toFixed(2)
-  );
-
-  const validHighs = highs.filter(v => typeof v === "number" && v > 0);
-  const validLows = lows.filter(v => typeof v === "number" && v > 0);
-  const dayHigh = Math.max(
-    validHighs.length ? Math.max(...validHighs) : livePrice,
-    Number(meta.regularMarketDayHigh || 0),
-    livePrice
-  );
-  const rawLow = validLows.length ? Math.min(...validLows) : Number(meta.regularMarketDayLow || livePrice);
-  const dayLow = rawLow > 0 ? Math.min(rawLow, livePrice) : livePrice;
-
-  return {
-    price: Number(livePrice.toFixed(2)),
-    prevClose,
-    dayHigh: Number(dayHigh.toFixed(2)),
-    dayLow: Number(dayLow.toFixed(2))
-  };
-}
-
 
 export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null, precomputedGate1 = null) {
   const [maxChart, intraChart, niftyChart, gate1] = await Promise.all([
     fetchYahooChartSingle(sym, "max", "1d"),
     fetchYahooChartSingle(sym, "2d", "1m"),
-    sharedNiftyBanner ? Promise.resolve(null) : fetchYahooChartSingle("^NSEI", "5d", "1d"),
+    sharedNiftyBanner ? Promise.resolve(null) : fetchYahooChartSingle("^NSEI", "2d", "1m"),
     precomputedGate1 ? Promise.resolve(precomputedGate1) : checkGate1GlobalNews(sym, companyName)
   ]);
 
@@ -364,7 +342,6 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
     };
   }
 
-  const meta = maxChart.meta || {};
   const ts = maxChart.timestamp || [];
   const q = maxChart.indicators?.quote?.[0] || {};
   const opens = q.open || [];
@@ -386,7 +363,7 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
       });
     }
   }
-    if (valid.length < 2) {
+  if (valid.length < 2) {
     return {
       passed: false,
       all3Passed: false,
@@ -398,26 +375,12 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
     };
   }
 
-  // 1. Live 24/7 price & true yesterday close
   const live = extractLatest24x7Price(intraChart, valid[valid.length - 1].c);
   const currentPrice = live.price;
   const prevClose = live.prevClose;
   const pctToday = prevClose > 0
     ? Number((((currentPrice - prevClose) / prevClose) * 100).toFixed(2))
     : 0;
-
-  // ... (peakHigh, postHighLow, fallPct, recoveryPct, gate2Pass, gate3Pass calculations stay unchanged) ...
-
-  // 2. Use live dayHigh & dayLow from extractLatest24x7Price
-  let dayHigh = live.dayHigh;
-  let dayLow = live.dayLow;
-
-
-  const currentPrice = Number(meta.regularMarketPrice || valid[valid.length - 1].c);
-  const prevClose = valid.length >= 2
-    ? valid[valid.length - 2].c
-    : Number(meta.previousClose || currentPrice);
-  const pctToday = prevClose > 0 ? Number((((currentPrice - prevClose) / prevClose) * 100).toFixed(2)) : 0;
 
   const listPrice = Number(valid[0].o.toFixed(2));
   const listDate = formatDateDmy(valid[0].t);
@@ -454,30 +417,32 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
   const todayGainPass = pctToday >= MIN_TODAY_GAIN_PCT;
   const gate2Pass = fallPct >= MIN_FALL_PCT && fallPct <= MAX_FALL_PCT;
   const gate3Pass = recoveryPct >= MIN_RECOVERY_PCT && recoveryPct <= MAX_RECOVERY_PCT;
-  const all3Passed = gate1.passed && gate2Pass && gate3Pass;
+  const all3Passed = gate1.passed && gate2Pass && gate3Pass && todayGainPass;
 
   const rejectReasons = [];
   if (!gate1.passed) {
     rejectReasons.push("Gate 1 Failed: No Indian NSE positive news found today/yesterday");
   }
+  if (!todayGainPass) {
+    rejectReasons.push(`Momentum Failed: Today gain is ${pctToday}% (needs >= +${MIN_TODAY_GAIN_PCT}%)`);
+  }
   if (!gate2Pass) {
     if (fallPct < MIN_FALL_PCT) {
-      rejectReasons.push(`Gate 2 Failed: Fall from IPO High is -${fallPct}% (needs -${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%, too shallow)`);
+      rejectReasons.push(`Gate 2 Failed: Fall from Peak is -${fallPct}% (needs -${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%)`);
     } else {
-      rejectReasons.push(`Gate 2 Failed: Fall from IPO High is -${fallPct}% (needs -${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%, fell >${MAX_FALL_PCT}%)`);
+      rejectReasons.push(`Gate 2 Failed: Fall from Peak is -${fallPct}% (exceeds -${MAX_FALL_PCT}%)`);
     }
   }
   if (!gate3Pass) {
     if (recoveryPct < MIN_RECOVERY_PCT) {
-      rejectReasons.push(`Gate 3 Failed: Rebound from Post-High Low is +${recoveryPct}% (needs +${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%, not bounced enough yet)`);
+      rejectReasons.push(`Gate 3 Failed: Rebound from Low is +${recoveryPct}% (needs +${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%)`);
     } else {
-      rejectReasons.push(`Gate 3 Failed: Rebound from Post-High Low is +${recoveryPct}% (needs +${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%, already rallied >${MAX_RECOVERY_PCT}%)`);
+      rejectReasons.push(`Gate 3 Failed: Rebound from Low is +${recoveryPct}% (already rallied >${MAX_RECOVERY_PCT}%)`);
     }
   }
 
-  let dayHigh = Math.max(Number(meta.regularMarketDayHigh || valid[valid.length - 1].h), currentPrice);
-  let dayLow = Number(meta.regularMarketDayLow || valid[valid.length - 1].l);
-  dayLow = dayLow > 0 ? Math.min(dayLow, currentPrice) : currentPrice;
+  const dayHigh = live.dayHigh;
+  const dayLow = live.dayLow;
 
   let vwap = currentPrice;
   let greenVol = 0;
@@ -522,7 +487,7 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
 
   const recent20 = valid.slice(-21, -1);
   const avg20Vol = recent20.length ? recent20.reduce((a, b) => a + b.v, 0) / recent20.length : 0;
-  const rvol = avg20Vol > 0 ? Number(((totVol || valid[valid.length - 1].v) / avg20Vol).toFixed(1)) : 1.0;
+  const rvol = avg20Vol > 0 ? Number(((totVol || valid[valid.length - 1].v) / avg20Vol).toFixed(2)) : 1.0;
 
   const allCloses = valid.map(x => x.c);
   const dma50 = allCloses.length >= 50 ? Number((allCloses.slice(-50).reduce((a, b) => a + b, 0) / 50).toFixed(2)) : currentPrice;
@@ -535,12 +500,10 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
   const dist52w = high52w > 0 ? Number((((currentPrice - high52w) / high52w) * 100).toFixed(1)) : 0;
 
   let niftyBanner = sharedNiftyBanner || "🟡 Nifty 50: Neutral";
-  if (!sharedNiftyBanner && niftyChart?.meta?.regularMarketPrice) {
-    const np = Number(niftyChart.meta.regularMarketPrice);
-    const nCloses = (niftyChart.indicators?.quote?.[0]?.close || []).filter(v => typeof v === "number" && v > 0);
-    const npc = nCloses.length >= 2
-      ? nCloses[nCloses.length - 2]
-      : Number(niftyChart.meta.previousClose || niftyChart.meta.chartPreviousClose || np);
+  if (!sharedNiftyBanner && niftyChart?.meta) {
+    const nLive = extractLatest24x7Price(niftyChart, 0);
+    const np = nLive.price;
+    const npc = nLive.prevClose;
     const npct = npc > 0 ? (((np - npc) / npc) * 100).toFixed(2) : "0.00";
     const nIcon = Number(npct) >= 0 ? "🟢" : "🔴";
     niftyBanner = `${nIcon} Nifty 50: ${np.toLocaleString("en-IN", { maximumFractionDigits: 1 })} (${Number(npct) >= 0 ? "+" : ""}${npct}%)`;
@@ -558,6 +521,7 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
     exchange: "NSE India",
     companyName,
     currentPrice,
+    prevClose,
     pctToday,
     peakHigh,
     peakDate,
@@ -605,9 +569,9 @@ export function buildTelegramMessage(a, alertNum) {
     ? "All 3 Gates Complete"
     : a.gate2Pass
     ? "Gate 1+2 Passed"
-    : "Gate 1 News Alert";
+        : "Gate 1 News Alert";
 
-    const g2LineIcon = a.gate2Pass ? "✅ Gate 2 Pass" : "🔴 Gate 2 Fail";
+  const g2LineIcon = a.gate2Pass ? "✅ Gate 2 Pass" : "🔴 Gate 2 Fail";
   const g3LineIcon = a.gate3Pass ? "✅ Gate 3 Pass" : "🔴 Gate 3 Fail";
 
   const newsLines = a.gate1.items
@@ -630,8 +594,17 @@ export function buildTelegramMessage(a, alertNum) {
   const vwapInd = a.currentPrice > a.vwap ? "🟢" : a.currentPrice === a.vwap ? "🟡" : "🔴";
   const volInd = a.buyPct >= 60 ? "🟢" : a.buyPct >= 45 ? "🟡" : "🔴";
   const rvolInd = a.rvol >= 1.5 ? "🟢" : a.rvol >= 0.8 ? "🟡" : "🔴";
-  const dmaStatus = a.currentPrice > a.dma50 && a.currentPrice > a.dma200 ? "Above 50 & 200 DMA" : "Below 50/200 DMA";
-  const dmaInd = dmaStatus.startsWith("Above") ? "🟢" : "🔴";
+
+  let dmaStatus = "Below 50 & 200 DMA";
+  let dmaInd = "🔴";
+  if (a.currentPrice > a.dma50 && a.currentPrice > a.dma200) {
+    dmaStatus = "Above 50 & 200 DMA";
+    dmaInd = "🟢";
+  } else if (a.currentPrice > a.dma200 || a.currentPrice > a.dma50) {
+    dmaStatus = a.currentPrice > a.dma200 ? "Above 200 DMA / Below 50 DMA" : "Above 50 DMA / Below 200 DMA";
+    dmaInd = "🟡";
+  }
+
   const w52Ind = Math.abs(a.dist52w) <= 15 ? "🟢" : Math.abs(a.dist52w) <= 40 ? "🟡" : "🔴";
 
   return [
@@ -660,3 +633,6 @@ export function buildTelegramMessage(a, alertNum) {
     `    ${w52Ind} 52W Range: ₹${a.low52w} – ₹${a.high52w} (${a.dist52w}% from 52W High)`
   ].join(NL);
 }
+
+
+
