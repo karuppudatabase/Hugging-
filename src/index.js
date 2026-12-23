@@ -1,4 +1,4 @@
-import { CORS_HEADERS, HEADERS, MIN_TODAY_GAIN_PCT } from "./config.js";
+import { CORS_HEADERS, MIN_TODAY_GAIN_PCT } from "./config.js";
 import {
   getNseEntries,
   fetchYahooBulk,
@@ -25,7 +25,7 @@ async function sendTelegram(env, text) {
   const chatId = env.TELEGRAM_CHAT_ID;
   if (!token || !chatId) return;
 
-  await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+  await fetch(`https://telegram.org{token}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -75,9 +75,11 @@ export default {
 
     const url = new URL(request.url);
 
+    // Returns both `symbols` (array of strings for app.js) and `entries`
     if (url.pathname === "/api/symbols") {
       const entries = await getNseEntries();
-      return Response.json({ count: entries.length, entries }, { headers: CORS_HEADERS });
+      const symbols = entries.map(e => e.symbol);
+      return Response.json({ count: symbols.length, symbols, entries }, { headers: CORS_HEADERS });
     }
 
     if (url.pathname === "/api/quotes") {
@@ -98,6 +100,14 @@ export default {
       const entries = await getNseEntries();
       const found = entries.find(e => e.symbol === sym);
       const result = await analyzeFull3Gate(sym, found?.name || "");
+
+      // Also push to Telegram if triggered from frontend pollAlertsBatch()
+      if (result.all3Passed && !hasAlertedToday(sym)) {
+        markAlertedToday(sym);
+        const msg = buildTelegramMessage(result, alertedCache.size);
+        ctx.waitUntil(sendTelegram(env, msg));
+      }
+
       return Response.json(result, { headers: CORS_HEADERS });
     }
 
@@ -106,18 +116,24 @@ export default {
       return Response.json({ status: "ok", ...summary }, { headers: CORS_HEADERS });
     }
 
+    // Uses RSSReader User-Agent so Google News RSS returns valid XML for loadNewsPanel()
     if (url.pathname === "/api/proxy") {
       const targetUrl = url.searchParams.get("url");
       if (!targetUrl || !targetUrl.startsWith("https://")) {
         return Response.json({ error: "Invalid url parameter" }, { status: 400, headers: CORS_HEADERS });
       }
-      const upstream = await fetch(targetUrl, { headers: HEADERS });
+      const upstream = await fetch(targetUrl, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; RSSReader/1.0)",
+          "Accept": "application/rss+xml, application/xml, text/xml, */*"
+        }
+      });
       const body = await upstream.text();
       return new Response(body, {
         status: upstream.status,
         headers: {
           ...CORS_HEADERS,
-          "Content-Type": upstream.headers.get("Content-Type") || "text/plain"
+          "Content-Type": upstream.headers.get("Content-Type") || "application/xml"
         }
       });
     }
