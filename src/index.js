@@ -20,7 +20,6 @@ function markAlertedToday(sym) {
   alertedCache.set(sym, getTodayIstStr());
 }
 
-
 async function sendTelegram(env, text) {
   const token = env.TELEGRAM_BOT_TOKEN;
   const chatId = env.TELEGRAM_CHAT_ID;
@@ -45,7 +44,6 @@ async function sendTelegram(env, text) {
     return { ok: false, error: String(e) };
   }
 }
-
 
 async function runMinuteBatchScan(env) {
   const entries = await getNseEntries();
@@ -85,7 +83,6 @@ export default {
 
     const url = new URL(request.url);
 
-    // 1. Live Telegram Hot-Check Endpoint
     if (url.pathname === "/api/test-telegram") {
       const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
       if (sym) {
@@ -102,25 +99,6 @@ export default {
       return Response.json({ telegram: tgRes }, { headers: CORS_HEADERS });
     }
 
-    // 2. Symbols Endpoint
-    if (url.pathname === "/api/symbols") {
-      const entries = await getNseEntries();
-      const symbols = entries.map(e => e.symbol);
-      return Response.json({ count: symbols.length, symbols, entries }, { headers: CORS_HEADERS });
-    }
-
-    // 3. Bulk Quotes Endpoint
-    if (url.pathname === "/api/quotes") {
-      const symsParam = url.searchParams.get("syms") || "";
-      const syms = symsParam
-        .split(",")
-        .map(s => s.trim().toUpperCase())
-        .filter(Boolean);
-      const data = await fetchYahooBulk(syms);
-      return Response.json(data, { headers: CORS_HEADERS });
-    }
-
-    // 4. 3-Gate Analysis Endpoint
     if (url.pathname === "/api/analyze-3gate") {
       const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
       if (!sym) {
@@ -129,52 +107,20 @@ export default {
       const entries = await getNseEntries();
       const found = entries.find(e => e.symbol === sym);
       const result = await analyzeFull3Gate(sym, found?.name || "");
-
-      if (result.all3Passed && !hasAlertedToday(sym)) {
-        markAlertedToday(sym);
-        const msg = buildTelegramMessage(result, alertedCache.size);
-        ctx.waitUntil(sendTelegram(env, msg));
-      }
-
       return Response.json(result, { headers: CORS_HEADERS });
     }
 
-    // 5. Manual Batch Scan Endpoint
     if (url.pathname === "/api/scan-news") {
       const summary = await runMinuteBatchScan(env);
       return Response.json({ status: "ok", ...summary }, { headers: CORS_HEADERS });
     }
 
-    // 6. RSS Proxy Endpoint
-    if (url.pathname === "/api/proxy") {
-      const targetUrl = url.searchParams.get("url");
-      if (!targetUrl || !targetUrl.startsWith("https://")) {
-        return Response.json({ error: "Invalid url parameter" }, { status: 400, headers: CORS_HEADERS });
-      }
-      const upstream = await fetch(targetUrl, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (compatible; RSSReader/1.0)",
-          "Accept": "application/rss+xml, application/xml, text/xml, */*"
-        }
-      });
-      const body = await upstream.text();
-      return new Response(body, {
-        status: upstream.status,
-        headers: {
-          ...CORS_HEADERS,
-          "Content-Type": upstream.headers.get("Content-Type") || "application/xml"
-        }
-      });
-    }
-
-    if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
-    }
-
     return Response.json(
       {
         status: "ok",
-        endpoints: ["/api/test-telegram", "/api/symbols", "/api/quotes", "/api/analyze-3gate", "/api/proxy", "/api/scan-news"]
+        mode: "Telegram Background Screener (No Web UI)",
+        cron: "Every 1 minute (* * * * *)",
+        endpoints: ["/api/test-telegram", "/api/analyze-3gate", "/api/scan-news"]
       },
       { headers: CORS_HEADERS }
     );
