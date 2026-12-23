@@ -56,6 +56,14 @@ export function escapeRegExpSafe(str) {
   return out;
 }
 
+export function hasWordMatch(text, keyword) {
+  if (!text || !keyword) return false;
+  const escaped = escapeRegExpSafe(String(keyword).trim());
+  if (!escaped) return false;
+  const regex = new RegExp(`(?:^|[^A-Z0-9])${escaped}(?:$|[^A-Z0-9])`, "i");
+  return regex.test(String(text));
+}
+
 export function cleanCompanyName(rawName) {
   return String(rawName || "")
     .toUpperCase()
