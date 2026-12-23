@@ -14,7 +14,6 @@ const HEADERS = {
   "Accept-Language": "en-US,en;q=0.9"
 };
 
-// Filter Settings (-50% to -95% IPO High -> Low drawdown)
 const MIN_FALL_PCT = 50.0;
 const MAX_FALL_PCT = 95.0;
 const MIN_RECOVERY_PCT = 2.0;
@@ -435,6 +434,7 @@ async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null,
   if (!maxChart) {
     return {
       passed: false,
+      all3Passed: false,
       symbol: sym,
       gate1,
       gate2Pass: false,
@@ -468,6 +468,7 @@ async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null,
   if (valid.length < 2) {
     return {
       passed: false,
+      all3Passed: false,
       symbol: sym,
       gate1,
       gate2Pass: false,
@@ -517,13 +518,11 @@ async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null,
   const todayGainPass = pctToday >= MIN_TODAY_GAIN_PCT;
   const gate2Pass = fallPct >= MIN_FALL_PCT && fallPct <= MAX_FALL_PCT;
   const gate3Pass = recoveryPct >= MIN_RECOVERY_PCT && recoveryPct <= MAX_RECOVERY_PCT;
+  const all3Passed = gate1.passed && gate2Pass && gate3Pass;
 
   const rejectReasons = [];
   if (!gate1.passed) {
     rejectReasons.push("Gate 1 Failed: No Indian NSE positive news found today/yesterday");
-  }
-  if (!todayGainPass) {
-    rejectReasons.push(`Today Gain Failed: ${pctToday >= 0 ? "+" : ""}${pctToday}% today (needs >= +${MIN_TODAY_GAIN_PCT}%)`);
   }
   if (!gate2Pass) {
     if (fallPct < MIN_FALL_PCT) {
@@ -612,7 +611,8 @@ async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null,
   }
 
   return {
-    passed: gate1.passed && todayGainPass && gate2Pass && gate3Pass,
+    passed: all3Passed,
+    all3Passed,
     reject_reasons: rejectReasons,
     gate1,
     todayGainPass,
@@ -662,6 +662,18 @@ function buildTelegramMessage(a, alertNum) {
   const nseLink = `https://${nseHost}/get-quotes/equity?symbol=${encodeURIComponent(a.symbol)}`;
   const chCount = a.gate1.channels.length || 1;
 
+  const g1Top = a.gate1?.passed ? "✅ Gate 1 Passed" : "🔴 Gate 1 Failed";
+  const g2Top = a.gate2Pass ? "✅ Gate 2 Passed" : "🔴 Gate 2 Failed";
+  const g3Top = a.gate3Pass ? "✅ Gate 3 Passed" : "🔴 Gate 3 Failed";
+  const statusTag = a.all3Passed
+    ? "All 3 Gates Complete"
+    : a.gate2Pass
+    ? "Gate 1+2 Passed"
+    : "Gate 1 News Alert";
+
+  const g2LineIcon = a.gate2Pass ? "✅ Gate 2 Pass" : "🔴 Gate 2 Fail";
+  const g3LineIcon = a.gate3Pass ? "✅ Gate 3 Pass" : "🔴 Gate 3 Fail";
+
   const newsLines = a.gate1.items
     .map(it => {
       const safeTitle = it.headline.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -669,6 +681,10 @@ function buildTelegramMessage(a, alertNum) {
       return `    🟢 [${it.dayTag} | ${it.channel}] <a href="${link}">${safeTitle}</a> [${it.tsIst}]`;
     })
     .join(NL);
+
+  const rejectLine = !a.all3Passed && a.reject_reasons?.length
+    ? [`  🔴 Reason: ${a.reject_reasons.join(" | ")}`]
+    : [];
 
   const diffRs = Number((a.currentPrice - a.dayHigh).toFixed(2));
   const diffPct = a.dayHigh > 0 ? Number((((a.currentPrice - a.dayHigh) / a.dayHigh) * 100).toFixed(2)) : 0;
@@ -685,14 +701,16 @@ function buildTelegramMessage(a, alertNum) {
   return [
     `📉 Alert #${alertNum} Today (${chCount}/42 News Channels) | ${a.niftyBanner}`,
     ``,
+    `${g1Top} | ${g2Top} | ${g3Top} (${statusTag})`,
     `🔻 [-${a.fallPct}% Low] | ${liveInd} Live Price: ₹${fmt(a.currentPrice)} (${pctSign}${a.pctToday.toFixed(2)}% today) [NSE India]`,
     `• ${a.symbol} (${pctSign}${a.pctToday.toFixed(2)}% today) | Live: ₹${fmt(a.currentPrice)}`,
     `  ✅ Gate 1 Pass (NSE India News - ${chCount} Channel(s) - Today & Yesterday):`,
     newsLines,
     `    🔗 <a href="${nseLink}">NSE Live Quote</a>`,
-    `  ✅ Gate 2 Pass (-${MIN_FALL_PCT}% to -${MAX_FALL_PCT}% IPO High → Low): ₹${fmt(a.peakHigh)} → ₹${fmt(a.postHighLow)} (${a.lowDate}) [-${a.fallPct}% | -₹${fmt(a.dropRs)}]`,
+    `  ${g2LineIcon} (-${MIN_FALL_PCT}% to -${MAX_FALL_PCT}% IPO High → Low): ₹${fmt(a.peakHigh)} → ₹${fmt(a.postHighLow)} (${a.lowDate}) [-${a.fallPct}% | -₹${fmt(a.dropRs)}]`,
     `  🏛️ IPO Listing → Peak: ₹${fmt(a.listPrice)} (${a.listDate}) → ₹${fmt(a.peakHigh)} (${a.peakDate}) [+${a.riseFromListPct}%]`,
-    `  ✅ Gate 3 Pass (+${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}% Low → Current): ₹${fmt(a.currentPrice)} (+${a.recoveryPct}% from post-high low)`,
+    `  ${g3LineIcon} (+${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}% Low → Current): ₹${fmt(a.currentPrice)} (+${a.recoveryPct}% from post-high low)`,
+    ...rejectLine,
     `  🟢 Today High: ₹${a.dayHigh.toFixed(1)} | 🔴 LOW Today Low: ₹${a.dayLow.toFixed(1)}`,
     `  🟢 HIGH Buy Vol: ${a.greenVol.toLocaleString("en-IN")} (${a.buyPct}%) | Val: ₹${a.buyValCr} Cr`,
     `  🔴 LOW Sell Vol: ${a.redVol.toLocaleString("en-IN")} (${a.sellPct}%) | Val: ₹${a.sellValCr} Cr`,
@@ -897,17 +915,27 @@ async function runBackgroundCronScan(env) {
         item.gate1
       );
 
-      if (analysis?.passed) {
+      if (analysis?.gate1?.passed) {
         alerted.push(item.sym);
         sentSymbols.push(item.sym);
+
+        const gateStatusLabel = analysis.all3Passed
+          ? "ALL 3 GATES PASSED"
+          : analysis.gate2Pass
+          ? "GATE 1+2 PASSED | GATE 3 FAILED"
+          : "GATE 1 PASSED | GATE 2 & 3 FAILED";
+
         goodNewsReport.push({
           symbol: item.sym,
           headline: item.gate1.items[0]?.headline || "",
           channel: item.gate1.items[0]?.channel || "",
+          live_price: analysis.currentPrice,
           pct_today: `+${analysis.pctToday}%`,
           fall_pct: `-${analysis.fallPct}%`,
           recovery_pct: `+${analysis.recoveryPct}%`,
-          result: "PASSED & ALERT SENT TO TELEGRAM"
+          gate_summary: `${analysis.gate1.passed ? "✅" : "🔴"} Gate 1 | ${analysis.gate2Pass ? "✅" : "🔴"} Gate 2 | ${analysis.gate3Pass ? "✅" : "🔴"} Gate 3`,
+          result: `SENT TO TELEGRAM (${gateStatusLabel})`,
+          rejected_reason: analysis.all3Passed ? "None" : analysis.reject_reasons.join(" | ")
         });
 
         const tracker = `📋 ALERTED_${todayStr}: ${alerted.join(", ")}`.slice(0, 4096);
@@ -924,20 +952,6 @@ async function runBackgroundCronScan(env) {
           text: buildTelegramMessage(analysis, alerted.length).slice(0, 4096),
           parse_mode: "HTML",
           disable_web_page_preview: true
-        });
-      } else {
-        goodNewsReport.push({
-          symbol: item.sym,
-          headline: item.gate1.items[0]?.headline || "",
-          channel: item.gate1.items[0]?.channel || "",
-          live_price: analysis?.currentPrice ?? null,
-          pct_today: analysis?.pctToday !== undefined ? `${analysis.pctToday >= 0 ? "+" : ""}${analysis.pctToday}%` : "N/A",
-          ipo_peak: analysis?.peakHigh ?? null,
-          post_high_low: analysis?.postHighLow ?? null,
-          fall_pct: analysis?.fallPct !== undefined ? `-${analysis.fallPct}%` : "N/A",
-          recovery_pct: analysis?.recoveryPct !== undefined ? `+${analysis.recoveryPct}%` : "N/A",
-          result: "REJECTED",
-          rejected_reason: (analysis?.reject_reasons || ["Unknown rejection"]).join(" | ")
         });
       }
     }
@@ -1029,8 +1043,9 @@ async function handleFetch(request, env) {
           post_high_low: analysis?.postHighLow ?? null,
           fall_pct: analysis?.fallPct !== undefined ? `-${analysis.fallPct}%` : "N/A",
           recovery_pct: analysis?.recoveryPct !== undefined ? `+${analysis.recoveryPct}%` : "N/A",
-          status: analysis?.passed ? "PASSED (ALL 3 GATES)" : "REJECTED",
-          rejected_reason: analysis?.passed
+          gate_summary: `${analysis?.gate1?.passed ? "✅" : "🔴"} Gate 1 | ${analysis?.gate2Pass ? "✅" : "🔴"} Gate 2 | ${analysis?.gate3Pass ? "✅" : "🔴"} Gate 3`,
+          status: analysis?.all3Passed ? "PASSED (ALL 3 GATES)" : "GATE 1 PASSED (PARTIAL)",
+          rejected_reason: analysis?.all3Passed
             ? "None — Passed all 3 gates!"
             : (analysis?.reject_reasons || ["Failed gate check"]).join(" | ")
         });
@@ -1055,6 +1070,53 @@ async function handleFetch(request, env) {
         ),
         { headers: { ...CORS_HEADERS, "Content-Type": "application/json" } }
       );
+    }
+
+    if (reqUrl.pathname === "/api/test-telegram") {
+      const token = (env?.TELEGRAM_BOT_TOKEN || "").trim();
+      const chatId = (env?.TELEGRAM_CHAT_ID || "").trim();
+      if (!token || !chatId) {
+        return new Response(JSON.stringify({ status: "error", reason: "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID" }), {
+          status: 400,
+          headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+        });
+      }
+      const sym = (reqUrl.searchParams.get("sym") || "SOLARWORLD").trim().toUpperCase();
+      const entries = await getNseEntries();
+      const found = entries.find(e => e.symbol === sym);
+      let analysis = await analyzeFull3Gate(sym, found?.name || "SOLARWORLD ENERGY SOLUTIONS");
+      if (!analysis?.gate1?.passed) {
+        analysis = {
+          ...analysis,
+          passed: true,
+          all3Passed: true,
+          gate1: {
+            passed: true,
+            channels: ["scanx.trade"],
+            items: [
+              {
+                dayTag: "TODAY",
+                channel: "scanx.trade",
+                headline: `${sym} test alert: Gate 1 + Gate 2 + Gate 3 verification`,
+                link: `https://www.nseindia.com/get-quotes/equity?symbol=${encodeURIComponent(sym)}`,
+                tsIst: formatIstFull(new Date())
+              }
+            ]
+          },
+          gate2Pass: true,
+          gate3Pass: true,
+          reject_reasons: []
+        };
+      }
+      const sent = await callTelegram(token, "sendMessage", {
+        chat_id: chatId,
+        text: buildTelegramMessage(analysis, 1).slice(0, 4096),
+        parse_mode: "HTML",
+        disable_web_page_preview: true
+      });
+      return new Response(JSON.stringify({ status: "ok", message: "Test alert sent to Telegram!", symbol: sym, telegram_response: sent }, null, 2), {
+        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
+      });
     }
 
     if (reqUrl.pathname === "/api/test-cron") {
