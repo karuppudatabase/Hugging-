@@ -178,7 +178,7 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
   const bHost = ["www", "bing", "com"].join(".");
   const yHost = ["feeds", "finance", "yahoo", "com"].join(".");
   const shortCo = companyName ? companyName.split(" ").slice(0, 2).join(" ") : "";
-  const bingQuery = `${shortCo || sym} stock India`;
+  const entityQuery = shortCo && shortCo !== sym ? `("${sym}" OR "${shortCo}")` : `"${sym}"`;
 
   // Checks Today + Yesterday (rolling 48 hours)
   const cutoffMs = Date.now() - 48 * 3600 * 1000;
@@ -188,99 +188,126 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
   const matched = [];
   const seen = new Set();
   const channels = new Set();
-  const debug = { bLatestStatus: 0, bBroadStatus: 0, yStatus: 0, rawItems: 0, sampleHeadlines: [] };
+  const debug = { feedStatuses: {}, rawItems: 0, sampleHeadlines: [] };
 
+  // Multiple targeted RSS feeds covering top Indian market channels
   const feeds = [
     {
       source: "bing_latest",
-      url: `https://${bHost}/news/search?q=${encodeURIComponent(bingQuery)}&qft=interval%3d%227%22&sortby=date&format=rss`
+      url: `https://${bHost}/news/search?q=${encodeURIComponent(`${shortCo || sym} stock India`)}&qft=interval%3d%227%22&sortby=date&format=rss`
     },
     {
-      source: "bing_broad",
-      url: `https://${bHost}/news/search?q=${encodeURIComponent(`"${sym}" OR "${shortCo || sym}" India`)}&sortby=date&format=rss`
+      source: "bing_tier1_channels",
+      url: `https://${bHost}/news/search?q=${encodeURIComponent(`${entityQuery} (Moneycontrol OR "Economic Times" OR Livemint OR "Business Standard" OR CNBC OR "NDTV Profit")`)}&sortby=date&format=rss`
     },
     {
-      source: "yahoo",
+      source: "bing_tier2_channels",
+      url: `https://${bHost}/news/search?q=${encodeURIComponent(`${entityQuery} ("Financial Express" OR "Hindu BusinessLine" OR "Zee Business" OR "Business Today" OR Reuters OR Scanx)`)}&sortby=date&format=rss`
+    },
+    {
+      source: "yahoo_in",
       url: `https://${yHost}/rss/2.0/headline?s=${encodeURIComponent(sym)}.NS&region=IN&lang=en-IN`
     }
   ];
 
-  for (const feed of feeds) {
-    if (matched.length >= 3) break;
-    try {
-      const res = await fetch(feed.url, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (compatible; RSSReader/1.0)",
-          "Accept": "application/rss+xml, application/xml, text/xml, */*"
-        }
-      });
-      if (feed.source === "bing_latest") debug.bLatestStatus = res.status;
-      else if (feed.source === "bing_broad") debug.bBroadStatus = res.status;
-      else debug.yStatus = res.status;
-      if (!res.ok) continue;
-
-      const xml = await res.text();
-      const parts = xml.split("<item>");
-      debug.rawItems += Math.max(0, parts.length - 1);
-
-      for (let i = 1; i < parts.length; i++) {
-        if (matched.length >= 3) break;
-        const endIdx = parts[i].indexOf("</item>");
-        const block = endIdx !== -1 ? parts[i].slice(0, endIdx) : parts[i];
-        const titleRaw = extractXmlTag(block, "title");
-        const linkRaw = extractXmlTag(block, "link");
-                let cleanLink = linkRaw.replace(/&amp;/g, "&");
-        try {
-          const parsedLink = new URL(cleanLink);
-          const realUrl = parsedLink.searchParams.get("url");
-          if (realUrl && realUrl.startsWith("http")) cleanLink = realUrl;
-        } catch (e) {}
-        
-        const pubRaw = extractXmlTag(block, "pubDate");
-        if (!titleRaw || !pubRaw) continue;
-
-        if (debug.sampleHeadlines.length < 3) debug.sampleHeadlines.push(`${titleRaw} (${pubRaw})`);
-
-        const pubDate = new Date(pubRaw);
-        if (Number.isNaN(pubDate.getTime()) || pubDate.getTime() < cutoffMs) continue;
-
-        let headline = titleRaw;
-        let channel = extractXmlTag(block, "source") || extractXmlTag(block, "News:Source") || (feed.source === "yahoo" ? "Yahoo Finance India" : "Indian Market News");
-        if (titleRaw.includes(" - ")) {
-          const idx = titleRaw.lastIndexOf(" - ");
-          headline = titleRaw.slice(0, idx).trim();
-          channel = titleRaw.slice(idx + 3).trim();
-        }
-
-        const upper = headline.toUpperCase();
-        if (feed.source !== "yahoo") {
-          if (!isStrictlyIndianNseNews(upper, channel.toUpperCase(), sym, companyName)) continue;
-        }
-                if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
-        if (!GOOD_NEWS_KEYWORDS.some(g => upper.includes(g))) continue;
-
-        const key = upper.slice(0, 65);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        channels.add(channel);
-
-        const pubIstDay = new Date(pubDate.getTime() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
-
-        matched.push({
-          dayTag: pubIstDay === todayStr ? "TODAY" : "YESTERDAY",
-          channel,
-          headline,
-          link: linkRaw,
-          tsIst: formatIstFull(pubDate)
+  // Fetch all channel feeds in parallel
+  const responses = await Promise.all(
+    feeds.map(async feed => {
+      try {
+        const res = await fetch(feed.url, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (compatible; RSSReader/1.0)",
+            "Accept": "application/rss+xml, application/xml, text/xml, */*"
+          }
         });
+        debug.feedStatuses[feed.source] = res.status;
+        if (!res.ok) return { feed, xml: "" };
+        return { feed, xml: await res.text() };
+      } catch (e) {
+        debug.feedStatuses[feed.source] = "ERR";
+        return { feed, xml: "" };
       }
-    } catch (e) {
-      debug.error = String(e);
+    })
+  );
+
+  for (const { feed, xml } of responses) {
+    if (!xml || matched.length >= 6) continue;
+    const parts = xml.split("<item>");
+    debug.rawItems += Math.max(0, parts.length - 1);
+
+    for (let i = 1; i < parts.length; i++) {
+      if (matched.length >= 6) break;
+      const endIdx = parts[i].indexOf("</item>");
+      const block = endIdx !== -1 ? parts[i].slice(0, endIdx) : parts[i];
+      const titleRaw = extractXmlTag(block, "title");
+      const linkRaw = extractXmlTag(block, "link");
+      const pubRaw = extractXmlTag(block, "pubDate");
+      if (!titleRaw || !pubRaw) continue;
+
+      if (debug.sampleHeadlines.length < 4) {
+        debug.sampleHeadlines.push(`${titleRaw} (${pubRaw})`);
+      }
+
+      const pubDate = new Date(pubRaw);
+      if (Number.isNaN(pubDate.getTime()) || pubDate.getTime() < cutoffMs) continue;
+
+      // Unwrap Bing redirect URL to get direct publisher link
+      let cleanLink = linkRaw.replace(/&amp;/g, "&");
+      try {
+        const parsedLink = new URL(cleanLink);
+        const realUrl = parsedLink.searchParams.get("url");
+        if (realUrl && realUrl.startsWith("http")) {
+          cleanLink = realUrl;
+        }
+      } catch (e) {}
+
+      let headline = titleRaw;
+      let channel =
+        extractXmlTag(block, "source") ||
+        extractXmlTag(block, "News:Source") ||
+        (feed.source === "yahoo_in" ? "Yahoo Finance India" : "Indian Market News");
+
+      if (titleRaw.includes(" - ")) {
+        const idx = titleRaw.lastIndexOf(" - ");
+        headline = titleRaw.slice(0, idx).trim();
+        channel = titleRaw.slice(idx + 3).trim();
+      }
+
+      // Fallback channel detection from cleanLink domain if generic
+      if (channel === "Indian Market News" && cleanLink.startsWith("http")) {
+        try {
+          const host = new URL(cleanLink).hostname.replace(/^www\./, "");
+          if (host) channel = host;
+        } catch (e) {}
+      }
+
+      const upper = headline.toUpperCase();
+      if (feed.source !== "yahoo_in") {
+        if (!isStrictlyIndianNseNews(upper, channel.toUpperCase(), sym, companyName)) continue;
+      }
+      if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
+      if (!GOOD_NEWS_KEYWORDS.some(g => upper.includes(g))) continue;
+
+      const key = `${channel.toUpperCase()}_${upper.slice(0, 50)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      channels.add(channel);
+
+      const pubIstDay = new Date(pubDate.getTime() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+
+      matched.push({
+        dayTag: pubIstDay === todayStr ? "TODAY" : "YESTERDAY",
+        channel,
+        headline,
+        link: cleanLink,
+        tsIst: formatIstFull(pubDate)
+      });
     }
   }
 
   return { passed: matched.length > 0, items: matched, channels: [...channels], debug };
 }
+
 
 export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null, precomputedGate1 = null) {
   const [maxChart, intraChart, niftyChart, gate1] = await Promise.all([
