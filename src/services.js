@@ -95,50 +95,34 @@ async function fetchYahooBulkChunk(syms) {
 
 export async function fetchYahooBulk(syms) {
   if (!syms || !syms.length) return { quotes: [], errors: [] };
-  const chunks = [];
-  for (let i = 0; i < syms.length; i += 100) {
-    chunks.push(syms.slice(i, i + 100));
-  }
-  const chunkResults = await Promise.all(chunks.map(c => fetchYahooBulkChunk(c)));
-  const merged = chunkResults.flat();
-  if (merged.length > 0) {
-    return { quotes: merged, errors: [] };
-  }
+  const limitedSyms = syms.slice(0, 25);
 
-  const limitedSyms = syms.slice(0, 20);
   const settled = await Promise.all(
     limitedSyms.map(async sym => {
-      const r = await fetchYahooChartSingle(sym, "5d", "1d");
+      const r = await fetchYahooChartSingle(sym, "1d", "1m");
       if (!r) return null;
-      const meta = r.meta || {};
-      const quote = r.indicators?.quote?.[0] || {};
-      const price = Number(meta.regularMarketPrice || 0);
+      const { price, prevClose, dayHigh, dayLow } = extractLatest24x7Price(r, 0);
       if (price <= 0) return null;
-      const closes = (quote.close || []).filter(v => typeof v === "number" && v > 0);
-      const prev = closes.length >= 2
-        ? closes[closes.length - 2]
-        : Number(meta.previousClose || meta.chartPreviousClose || price);
-      const highs = (quote.high || []).filter(v => typeof v === "number" && v > 0);
-      const lows = (quote.low || []).filter(v => typeof v === "number" && v > 0);
-      const high = Math.max(highs.length ? highs[highs.length - 1] : price, Number(meta.regularMarketDayHigh || 0), price);
-      const lowCandidate = lows.length ? lows[lows.length - 1] : Number(meta.regularMarketDayLow || price);
-      const low = lowCandidate > 0 ? Math.min(lowCandidate, price) : price;
-      const diff = price - prev;
-      const pct = prev > 0 ? (diff / prev) * 100 : 0;
+
+      const diff = Number((price - prevClose).toFixed(2));
+      const pct = prevClose > 0 ? Number(((diff / prevClose) * 100).toFixed(2)) : 0;
+
       return {
         symbol: sym,
         price,
         diff,
         pct,
-        high,
-        low,
-        highCurr: Math.max(0, high - price),
-        currLow: Math.max(0, price - low)
+        high: dayHigh,
+        low: dayLow,
+        highCurr: Math.max(0, Number((dayHigh - price).toFixed(2))),
+        currLow: Math.max(0, Number((price - dayLow).toFixed(2)))
       };
     })
   );
+
   return { quotes: settled.filter(Boolean), errors: [] };
 }
+
 
 export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, companyName) {
   if (NON_INDIAN_EXCHANGE_KEYWORDS.some(badEx => upperHeadline.includes(badEx))) {
@@ -307,6 +291,57 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
 
   return { passed: matched.length > 0, items: matched, channels: [...channels], debug };
 }
+function extractLatest24x7Price(chartResult, fallbackClose = 0) {
+  if (!chartResult) return { price: fallbackClose, prevClose: fallbackClose, dayHigh: fallbackClose, dayLow: fallbackClose };
+
+  const meta = chartResult.meta || {};
+  const ts = chartResult.timestamp || [];
+  const quote = chartResult.indicators?.quote?.[0] || {};
+  const closes = quote.close || [];
+  const highs = quote.high || [];
+  const lows = quote.low || [];
+
+  let lastCandlePrice = 0;
+  let lastCandleTs = 0;
+  for (let i = closes.length - 1; i >= 0; i--) {
+    if (typeof closes[i] === "number" && closes[i] > 0) {
+      lastCandlePrice = closes[i];
+      lastCandleTs = ts[i] || 0;
+      break;
+    }
+  }
+
+  const metaPrice = Number(meta.regularMarketPrice || 0);
+  const metaTs = Number(meta.regularMarketTime || 0);
+
+  // Pick whichever tick is newer (1m candle vs regularMarketPrice)
+  let livePrice = metaPrice > 0 ? metaPrice : lastCandlePrice;
+  if (lastCandlePrice > 0 && lastCandleTs >= metaTs) {
+    livePrice = lastCandlePrice;
+  }
+  if (livePrice <= 0) livePrice = fallbackClose;
+
+  const prevClose = Number(
+    (meta.chartPreviousClose || meta.previousClose || fallbackClose || livePrice).toFixed(2)
+  );
+
+  const validHighs = highs.filter(v => typeof v === "number" && v > 0);
+  const validLows = lows.filter(v => typeof v === "number" && v > 0);
+  const dayHigh = Math.max(
+    validHighs.length ? Math.max(...validHighs) : livePrice,
+    Number(meta.regularMarketDayHigh || 0),
+    livePrice
+  );
+  const rawLow = validLows.length ? Math.min(...validLows) : Number(meta.regularMarketDayLow || livePrice);
+  const dayLow = rawLow > 0 ? Math.min(rawLow, livePrice) : livePrice;
+
+  return {
+    price: Number(livePrice.toFixed(2)),
+    prevClose,
+    dayHigh: Number(dayHigh.toFixed(2)),
+    dayLow: Number(dayLow.toFixed(2))
+  };
+}
 
 
 export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null, precomputedGate1 = null) {
@@ -351,7 +386,7 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
       });
     }
   }
-  if (valid.length < 2) {
+    if (valid.length < 2) {
     return {
       passed: false,
       all3Passed: false,
@@ -362,6 +397,21 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
       reject_reasons: ["Insufficient historical daily bars (< 2 days)"]
     };
   }
+
+  // 1. Live 24/7 price & true yesterday close
+  const live = extractLatest24x7Price(intraChart, valid[valid.length - 1].c);
+  const currentPrice = live.price;
+  const prevClose = live.prevClose;
+  const pctToday = prevClose > 0
+    ? Number((((currentPrice - prevClose) / prevClose) * 100).toFixed(2))
+    : 0;
+
+  // ... (peakHigh, postHighLow, fallPct, recoveryPct, gate2Pass, gate3Pass calculations stay unchanged) ...
+
+  // 2. Use live dayHigh & dayLow from extractLatest24x7Price
+  let dayHigh = live.dayHigh;
+  let dayLow = live.dayLow;
+
 
   const currentPrice = Number(meta.regularMarketPrice || valid[valid.length - 1].c);
   const prevClose = valid.length >= 2
