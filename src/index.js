@@ -23,9 +23,11 @@ function markAlertedToday(sym) {
 async function sendTelegram(env, text) {
   const token = env.TELEGRAM_BOT_TOKEN;
   const chatId = env.TELEGRAM_CHAT_ID;
-  if (!token || !chatId) return;
+  if (!token || !chatId) {
+    return { ok: false, error: "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in Cloudflare Secrets" };
+  }
 
-  await fetch(`https://telegram.org{token}/sendMessage`, {
+  const res = await fetch(`https://telegram.org{token}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -35,13 +37,14 @@ async function sendTelegram(env, text) {
       disable_web_page_preview: true
     })
   });
+  return await res.json();
 }
 
 async function runMinuteBatchScan(env) {
   const entries = await getNseEntries();
   if (!entries.length) return { scanned: 0, alertsSent: 0 };
 
-  const BATCH_SIZE = 15;
+  const BATCH_SIZE = 8;
   const minuteIndex = Math.floor(Date.now() / 60000);
   const start = (minuteIndex * BATCH_SIZE) % entries.length;
   const batch = entries.slice(start, start + BATCH_SIZE);
@@ -75,13 +78,31 @@ export default {
 
     const url = new URL(request.url);
 
-    // Returns both `symbols` (array of strings for app.js) and `entries`
+    // 1. Live Telegram Hot-Check Endpoint
+    if (url.pathname === "/api/test-telegram") {
+      const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
+      if (sym) {
+        const entries = await getNseEntries();
+        const found = entries.find(e => e.symbol === sym);
+        const result = await analyzeFull3Gate(sym, found?.name || "");
+        const msg = buildTelegramMessage(result, 1);
+        const tgRes = await sendTelegram(env, msg);
+        return Response.json({ symbol: sym, telegram: tgRes }, { headers: CORS_HEADERS });
+      }
+
+      const testMsg = `✅ <b>NSE 3-Gate Screener Connected!</b>\nTime: ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST`;
+      const tgRes = await sendTelegram(env, testMsg);
+      return Response.json({ telegram: tgRes }, { headers: CORS_HEADERS });
+    }
+
+    // 2. Symbols Endpoint
     if (url.pathname === "/api/symbols") {
       const entries = await getNseEntries();
       const symbols = entries.map(e => e.symbol);
       return Response.json({ count: symbols.length, symbols, entries }, { headers: CORS_HEADERS });
     }
 
+    // 3. Bulk Quotes Endpoint
     if (url.pathname === "/api/quotes") {
       const symsParam = url.searchParams.get("syms") || "";
       const syms = symsParam
@@ -92,6 +113,7 @@ export default {
       return Response.json(data, { headers: CORS_HEADERS });
     }
 
+    // 4. 3-Gate Analysis Endpoint
     if (url.pathname === "/api/analyze-3gate") {
       const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
       if (!sym) {
@@ -101,7 +123,6 @@ export default {
       const found = entries.find(e => e.symbol === sym);
       const result = await analyzeFull3Gate(sym, found?.name || "");
 
-      // Also push to Telegram if triggered from frontend pollAlertsBatch()
       if (result.all3Passed && !hasAlertedToday(sym)) {
         markAlertedToday(sym);
         const msg = buildTelegramMessage(result, alertedCache.size);
@@ -111,12 +132,13 @@ export default {
       return Response.json(result, { headers: CORS_HEADERS });
     }
 
+    // 5. Manual Batch Scan Endpoint
     if (url.pathname === "/api/scan-news") {
       const summary = await runMinuteBatchScan(env);
       return Response.json({ status: "ok", ...summary }, { headers: CORS_HEADERS });
     }
 
-    // Uses RSSReader User-Agent so Google News RSS returns valid XML for loadNewsPanel()
+    // 6. RSS Proxy Endpoint
     if (url.pathname === "/api/proxy") {
       const targetUrl = url.searchParams.get("url");
       if (!targetUrl || !targetUrl.startsWith("https://")) {
@@ -145,7 +167,7 @@ export default {
     return Response.json(
       {
         status: "ok",
-        endpoints: ["/api/symbols", "/api/quotes", "/api/analyze-3gate", "/api/proxy", "/api/scan-news"]
+        endpoints: ["/api/test-telegram", "/api/symbols", "/api/quotes", "/api/analyze-3gate", "/api/proxy", "/api/scan-news"]
       },
       { headers: CORS_HEADERS }
     );
