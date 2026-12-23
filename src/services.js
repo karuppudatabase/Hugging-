@@ -130,7 +130,6 @@ export function extractLatest24x7Price(chartResult, fallbackClose = 0) {
   };
 }
 
-
 export async function fetchYahooBulk(syms) {
   if (!syms || !syms.length) return { quotes: [], errors: [] };
   const host = ["query1", "finance", "yahoo", "com"].join(".");
@@ -198,8 +197,6 @@ export async function fetchYahooBulk(syms) {
 
   return { quotes, errors };
 }
-
-
 
 export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, companyName) {
   if (NON_INDIAN_EXCHANGE_KEYWORDS.some(badEx => upperHeadline.includes(badEx))) {
@@ -323,7 +320,7 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
         (feed.source === "yahoo_in" ? "Yahoo Finance India" : "Indian Market News")
       );
 
-            if (titleRaw.includes(" - ")) {
+      if (titleRaw.includes(" - ")) {
         const idx = titleRaw.lastIndexOf(" - ");
         headline = titleRaw.slice(0, idx).trim();
         channel = titleRaw.slice(idx + 3).trim();
@@ -610,7 +607,7 @@ export function buildTelegramMessage(a, alertNum) {
     ? "All 3 Gates Complete"
     : a.gate2Pass
     ? "Gate 1+2 Passed"
-        : "Gate 1 News Alert";
+    : "Gate 1 News Alert";
 
   const g2LineIcon = a.gate2Pass ? "✅ Gate 2 Pass" : "🔴 Gate 2 Fail";
   const g3LineIcon = a.gate3Pass ? "✅ Gate 3 Pass" : "🔴 Gate 3 Fail";
@@ -674,6 +671,3 @@ export function buildTelegramMessage(a, alertNum) {
     `    ${w52Ind} 52W Range: ₹${a.low52w} – ₹${a.high52w} (${a.dist52w}% from 52W High)`
   ].join(NL);
 }
-
-
-
