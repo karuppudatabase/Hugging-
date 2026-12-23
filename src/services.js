@@ -229,6 +229,13 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
         const block = endIdx !== -1 ? parts[i].slice(0, endIdx) : parts[i];
         const titleRaw = extractXmlTag(block, "title");
         const linkRaw = extractXmlTag(block, "link");
+                let cleanLink = linkRaw.replace(/&amp;/g, "&");
+        try {
+          const parsedLink = new URL(cleanLink);
+          const realUrl = parsedLink.searchParams.get("url");
+          if (realUrl && realUrl.startsWith("http")) cleanLink = realUrl;
+        } catch (e) {}
+        
         const pubRaw = extractXmlTag(block, "pubDate");
         if (!titleRaw || !pubRaw) continue;
 
