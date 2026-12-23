@@ -20,6 +20,7 @@ function markAlertedToday(sym) {
   alertedCache.set(sym, getTodayIstStr());
 }
 
+
 async function sendTelegram(env, text) {
   const token = env.TELEGRAM_BOT_TOKEN;
   const chatId = env.TELEGRAM_CHAT_ID;
@@ -27,18 +28,24 @@ async function sendTelegram(env, text) {
     return { ok: false, error: "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in Cloudflare Secrets" };
   }
 
-  const res = await fetch(`https://telegram.org{token}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text: text.slice(0, 4096),
-      parse_mode: "HTML",
-      disable_web_page_preview: true
-    })
-  });
-  return await res.json();
+  try {
+    const tgHost = ["api", "telegram", "org"].join(".");
+    const res = await fetch(`https://${tgHost}/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: text.slice(0, 4096),
+        parse_mode: "HTML",
+        disable_web_page_preview: true
+      })
+    });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
 }
+
 
 async function runMinuteBatchScan(env) {
   const entries = await getNseEntries();
