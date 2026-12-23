@@ -16,8 +16,8 @@ export async function getNseEntries() {
     const res = await fetch(csvUrl, {
       headers: {
         ...HEADERS,
-        Referer: "https://www.nseindia.com/",
-        Origin: "https://www.nseindia.com"
+        Referer: "https://nseindia.com",
+        Origin: "https://nseindia.com"
       }
     });
     if (res.ok) {
@@ -175,12 +175,12 @@ export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, compan
 }
 
 export async function checkGate1GlobalNews(sym, companyName = "") {
-  const gHost = ["news", "google", "com"].join(".");
   const bHost = ["www", "bing", "com"].join(".");
+  const yHost = ["feeds", "finance", "yahoo", "com"].join(".");
   const shortCo = companyName ? companyName.split(" ").slice(0, 2).join(" ") : "";
-  const queryTerm = shortCo && shortCo !== sym ? `"${sym}" OR "${shortCo}"` : `"${sym}"`;
-  const q = `(${queryTerm}) (NSE OR BSE OR India OR share OR stock OR crore)`;
+  const bingQuery = `${shortCo || sym} stock India`;
 
+  // Checks Today + Yesterday (rolling 48 hours)
   const cutoffMs = Date.now() - 48 * 3600 * 1000;
   const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
   const todayStr = nowIst.toISOString().slice(0, 10);
@@ -188,16 +188,20 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
   const matched = [];
   const seen = new Set();
   const channels = new Set();
-  const debug = { gStatus: 0, bStatus: 0, rawItems: 0, sampleHeadlines: [] };
+  const debug = { bLatestStatus: 0, bBroadStatus: 0, yStatus: 0, rawItems: 0, sampleHeadlines: [] };
 
   const feeds = [
     {
-      source: "google",
-      url: `https://${gHost}/rss/search?q=${encodeURIComponent(q)}&hl=en-IN&gl=IN&ceid=IN:en`
+      source: "bing_latest",
+      url: `https://${bHost}/news/search?q=${encodeURIComponent(bingQuery)}&qft=interval%3d%227%22&sortby=date&format=rss`
     },
     {
-      source: "bing",
-      url: `https://${bHost}/news/search?q=${encodeURIComponent(`${shortCo || sym} NSE India`)}&format=rss`
+      source: "bing_broad",
+      url: `https://${bHost}/news/search?q=${encodeURIComponent(`"${sym}" OR "${shortCo || sym}" India`)}&sortby=date&format=rss`
+    },
+    {
+      source: "yahoo",
+      url: `https://${yHost}/rss/2.0/headline?s=${encodeURIComponent(sym)}.NS&region=IN&lang=en-IN`
     }
   ];
 
@@ -210,8 +214,9 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
           "Accept": "application/rss+xml, application/xml, text/xml, */*"
         }
       });
-      if (feed.source === "google") debug.gStatus = res.status;
-      else debug.bStatus = res.status;
+      if (feed.source === "bing_latest") debug.bLatestStatus = res.status;
+      else if (feed.source === "bing_broad") debug.bBroadStatus = res.status;
+      else debug.yStatus = res.status;
       if (!res.ok) continue;
 
       const xml = await res.text();
@@ -227,13 +232,13 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
         const pubRaw = extractXmlTag(block, "pubDate");
         if (!titleRaw || !pubRaw) continue;
 
-        if (debug.sampleHeadlines.length < 3) debug.sampleHeadlines.push(titleRaw);
+        if (debug.sampleHeadlines.length < 3) debug.sampleHeadlines.push(`${titleRaw} (${pubRaw})`);
 
         const pubDate = new Date(pubRaw);
         if (Number.isNaN(pubDate.getTime()) || pubDate.getTime() < cutoffMs) continue;
 
         let headline = titleRaw;
-        let channel = extractXmlTag(block, "source") || extractXmlTag(block, "News:Source") || "Indian Market News";
+        let channel = extractXmlTag(block, "source") || extractXmlTag(block, "News:Source") || (feed.source === "yahoo" ? "Yahoo Finance India" : "Indian Market News");
         if (titleRaw.includes(" - ")) {
           const idx = titleRaw.lastIndexOf(" - ");
           headline = titleRaw.slice(0, idx).trim();
@@ -241,8 +246,10 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
         }
 
         const upper = headline.toUpperCase();
-        if (!isStrictlyIndianNseNews(upper, channel.toUpperCase(), sym, companyName)) continue;
-        if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
+        if (feed.source !== "yahoo") {
+          if (!isStrictlyIndianNseNews(upper, channel.toUpperCase(), sym, companyName)) continue;
+        }
+                if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
         if (!GOOD_NEWS_KEYWORDS.some(g => upper.includes(g))) continue;
 
         const key = upper.slice(0, 65);
@@ -516,7 +523,7 @@ export function buildTelegramMessage(a, alertNum) {
     ? "Gate 1+2 Passed"
     : "Gate 1 News Alert";
 
-  const g2LineIcon = a.gate2Pass ? "✅ Gate 2 Pass" : "🔴 Gate 2 Fail";
+    const g2LineIcon = a.gate2Pass ? "✅ Gate 2 Pass" : "🔴 Gate 2 Fail";
   const g3LineIcon = a.gate3Pass ? "✅ Gate 3 Pass" : "🔴 Gate 3 Fail";
 
   const newsLines = a.gate1.items
