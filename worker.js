@@ -576,7 +576,7 @@ async function runBackgroundCronScan(env) {
     const allSyms = await getNseSymbolsList();
     if (!allSyms.length) return { status: "error", reason: "Empty NSE symbol list" };
 
-    const sliceSize = 25;
+    const sliceSize = 60;
     const totalSlices = Math.ceil(allSyms.length / sliceSize);
     const minuteIdx = Math.floor(Date.now() / 60000);
     const sliceIdx = minuteIdx % totalSlices;
@@ -616,7 +616,7 @@ async function runBackgroundCronScan(env) {
     }
 
     const sentSymbols = [];
-    const checkedSyms = movers.slice(0, 4);
+    const checkedSyms = movers.slice(0, 5);
     for (const sym of checkedSyms) {
       if (alerted.includes(sym)) continue;
       const analysis = await analyzeFull3Gate(sym, sharedNiftyBanner);
@@ -670,7 +670,7 @@ async function handleFetch(request, env) {
 
     if (reqUrl.pathname === "/api/quotes") {
       const raw = reqUrl.searchParams.get("syms") || "";
-      const syms = raw.split(",").map(s => s.trim().toUpperCase()).filter(Boolean).slice(0, 25);
+      const syms = raw.split(",").map(s => s.trim().toUpperCase()).filter(Boolean).slice(0, 60);
       const result = await fetchYahooBulk(syms);
       return new Response(JSON.stringify(result), {
         headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
