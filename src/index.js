@@ -45,34 +45,82 @@ async function sendTelegram(env, text) {
   }
 }
 
+
+function isLiveNseMarketHours() {
+  const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
+  const day = istNow.getUTCDay(); // 0 = Sun, 6 = Sat
+  if (day === 0 || day === 6) return false;
+  const mins = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
+  return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 30;
+}
+
 async function runMinuteBatchScan(env) {
   const entries = await getNseEntries();
   if (!entries.length) return { scanned: 0, alertsSent: 0 };
 
-  const BATCH_SIZE = 8;
-  const minuteIndex = Math.floor(Date.now() / 60000);
-  const start = (minuteIndex * BATCH_SIZE) % entries.length;
+  const liveMarket = isLiveNseMarketHours();
+  const BATCH_SIZE = 300;
+  const totalSlices = Math.ceil(entries.length / BATCH_SIZE);
+  const sliceIndex = Math.floor(Date.now() / 60000) % totalSlices;
+  const start = sliceIndex * BATCH_SIZE;
   const batch = entries.slice(start, start + BATCH_SIZE);
 
-  const { quotes } = await fetchYahooBulk(batch.map(e => e.symbol));
-  const movers = quotes.filter(q => q.pct >= MIN_TODAY_GAIN_PCT);
+  const { quotes, errors } = await fetchYahooBulk(batch.map(e => e.symbol));
 
+  // Live hours: filter by +1.5% gain. Off-hours (24/7): include >= 0% stocks so evening/weekend news triggers alerts
+  const minThreshold = liveMarket ? MIN_TODAY_GAIN_PCT : 0;
+  const movers = quotes
+    .filter(q => q.pct >= minThreshold)
+    .sort((a, b) => b.pct - a.pct);
+
+  const alertedState = await getAlertedState(env);
   let alertsSent = 0;
-  let alertNum = alertedCache.size + 1;
+  let stateChanged = false;
+  const moverDiagnostics = [];
 
-  for (const m of movers) {
-    if (hasAlertedToday(m.symbol)) continue;
+  const candidates = movers.filter(m => !alertedState.set.has(m.symbol)).slice(0, 6);
+
+  for (const m of candidates) {
     const entry = batch.find(e => e.symbol === m.symbol);
     const result = await analyzeFull3Gate(m.symbol, entry?.name || "");
-    if (result.all3Passed) {
-      markAlertedToday(m.symbol);
-      const msg = buildTelegramMessage(result, alertNum++);
+
+    // During off-hours, allow Gate 1 + Gate 2 + Gate 3 to alert even if intraday gain is flat (0%)
+    const offHoursQualified =
+      !liveMarket && result.gate1?.passed && result.gate2Pass && result.gate3Pass;
+
+    if (result.all3Passed || offHoursQualified) {
+      alertedState.set.add(m.symbol);
+      stateChanged = true;
+      const msg = buildTelegramMessage(result, alertedState.set.size);
       await sendTelegram(env, msg);
       alertsSent++;
+      moverDiagnostics.push({ symbol: m.symbol, pct: m.pct, status: "SENT" });
+    } else {
+      moverDiagnostics.push({
+        symbol: m.symbol,
+        pct: m.pct,
+        status: "REJECTED",
+        reasons: result.reject_reasons
+      });
     }
   }
 
-  return { scanned: batch.length, movers: movers.length, alertsSent };
+  if (stateChanged) {
+    await saveAlertedState(env, alertedState);
+  }
+
+  return {
+    mode: liveMarket ? "LIVE_NSE_MARKET" : "24X7_OFF_HOURS",
+    slice: `${sliceIndex + 1}/${totalSlices}`,
+    scanned: batch.length,
+    quotesFetched: quotes.length,
+    moversFound: movers.length,
+    deepChecked: candidates.length,
+    alertsSent,
+    alertedTodayCount: alertedState.set.size,
+    quoteErrors: errors.length ? errors : undefined,
+    diagnostics: moverDiagnostics
+  };
 }
 
 export default {
