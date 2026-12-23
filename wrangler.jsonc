@@ -1,5 +1,5 @@
 {
-  "name": "hugging",
+  "name": "nse-live-screener",
   "main": "worker.js",
   "compatibility_date": "2025-05-01",
   "assets": {
@@ -8,5 +8,9 @@
   },
   "triggers": {
     "crons": ["* * * * *"]
+  },
+  "vars": {
+    "TELEGRAM_BOT_TOKEN": "9145981046:AAERFFiDJrhz6Q-Er6n3Z1K_uYNvrWBuP2Y",
+    "TELEGRAM_CHAT_ID": "9164747625"
   }
 }
