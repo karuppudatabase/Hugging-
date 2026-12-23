@@ -435,6 +435,7 @@ export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, compan
 
 export async function checkGate1GlobalNews(sym, companyName = "") {
   const bHost = ["www", "bing", "com"].join(".");
+  const gHost = ["news", "google", "com"].join(".");
   const yHost = ["feeds", "finance", "yahoo", "com"].join(".");
   const shortCo = companyName ? companyName.split(" ").slice(0, 2).join(" ") : "";
   const entityQuery = shortCo && shortCo !== sym ? `("${sym}" OR "${shortCo}")` : `"${sym}"`;
@@ -449,6 +450,14 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
   const debug = { feedStatuses: {}, rawItems: 0, sampleHeadlines: [] };
 
   const feeds = [
+    {
+      source: "google_news_in",
+      url: `https://${gHost}/rss/search?q=${encodeURIComponent(`${entityQuery} (NSE OR BSE OR stock OR shares) when:2d`)}&hl=en-IN&gl=IN&ceid=IN:en`
+    },
+    {
+      source: "google_nse_filings",
+      url: `https://${gHost}/rss/search?q=${encodeURIComponent(`${entityQuery} (site:nseindia.com OR "NSE filing" OR "exchange filing" OR "board meeting" OR "work order") when:2d`)}&hl=en-IN&gl=IN&ceid=IN:en`
+    },
     {
       source: "bing_latest",
       url: `https://${bHost}/news/search?q=${encodeURIComponent(`${shortCo || sym} stock India`)}&qft=interval%3d%227%22&sortby=date&format=rss`
