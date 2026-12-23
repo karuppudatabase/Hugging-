@@ -19,6 +19,7 @@ let newsOpen = false;
 let logsOpen = false;
 let scanCursor = 0;
 
+const checkedAlertSyms = new Set();
 const MIN_REFRESH_SEC = 60;
 const AUTO_REFRESH_SEC = Math.max(MIN_REFRESH_SEC, 60);
 const RANGE_BTNS = ["rng-all", "rng-0-100", "rng-100-500", "rng-500-1000", "rng-1000-plus"];
@@ -82,8 +83,11 @@ async function init() {
 function updateStatus() {
   const valid = Object.values(stockData).filter(r => r && typeof r.price === "number" && r.price > 0).length;
   const total = allSymbols.length || valid;
-  document.getElementById("statusText").innerHTML =
-    `Loaded <span>${valid}</span> of <span>${total}</span> NSE stocks (All Prices) • Auto-refresh every ${AUTO_REFRESH_SEC}s`;
+  const statusEl = document.getElementById("statusText");
+  if (statusEl) {
+    statusEl.innerHTML =
+      `Loaded <span>${valid}</span> of <span>${total}</span> NSE stocks (All Prices) • Auto-refresh every ${AUTO_REFRESH_SEC}s`;
+  }
 }
 
 async function loadAllStocks(forceFull = false) {
@@ -91,7 +95,6 @@ async function loadAllStocks(forceFull = false) {
   isFetching = true;
 
   try {
-    // Scan 500 stocks per 60s cycle (or all symbols if Refresh clicked)
     const sliceSize = forceFull ? allSymbols.length : 500;
     const targetSyms = [];
     for (let i = 0; i < sliceSize; i++) {
@@ -192,7 +195,7 @@ function sortBy(col) {
 }
 
 function getFilteredRows() {
-  const q = document.getElementById("searchInput").value.trim().toUpperCase();
+  const q = (document.getElementById("searchInput")?.value || "").trim().toUpperCase();
   const base = Object.values(stockData).filter(r => {
     if (!r || typeof r.price !== "number" || r.price <= 0) return false;
     if (q && !r.symbol.includes(q)) return false;
@@ -201,9 +204,12 @@ function getFilteredRows() {
     return true;
   });
 
-  document.getElementById("cnt-all").textContent = base.length;
-  document.getElementById("cnt-high").textContent = base.filter(r => r.pct > 0).length;
-  document.getElementById("cnt-low").textContent = base.filter(r => r.pct < 0).length;
+  const cntAll = document.getElementById("cnt-all");
+  const cntHigh = document.getElementById("cnt-high");
+  const cntLow = document.getElementById("cnt-low");
+  if (cntAll) cntAll.textContent = base.length;
+  if (cntHigh) cntHigh.textContent = base.filter(r => r.pct > 0).length;
+  if (cntLow) cntLow.textContent = base.filter(r => r.pct < 0).length;
 
   return base
     .filter(r => {
@@ -221,9 +227,11 @@ function getFilteredRows() {
 
 function renderTable() {
   const rows = getFilteredRows();
-  document.getElementById("matchInfo").textContent = `Showing ${rows.length} matching stocks`;
+  const matchEl = document.getElementById("matchInfo");
+  if (matchEl) matchEl.textContent = `Showing ${rows.length} matching stocks`;
 
   const tbody = document.getElementById("stockBody");
+  if (!tbody) return;
   tbody.innerHTML = rows
     .map(r => {
       const cls = r.pct >= 0 ? "pos" : "neg";
@@ -286,15 +294,27 @@ function clearLogs() {
 
 async function loadNewsPanel() {
   const box = document.getElementById("newsContent");
-  const sym = document.getElementById("searchInput").value.trim().toUpperCase();
+  const sym = (document.getElementById("searchInput")?.value || "").trim().toUpperCase();
   box.innerHTML = "Loading latest NSE filings & news...";
   try {
     const gHost = ["news", "google", "com"].join(".");
-    const query = sym ? `${sym} NSE OR BSE stock India when:1d` : "NSE stock market India when:1d";
+    const query = sym ? `${sym} NSE OR BSE stock` : "NSE stock market India";
     const rssUrl = `https://${gHost}/rss/search?q=${encodeURIComponent(query)}&hl=en-IN&gl=IN&ceid=IN:en`;
+
     const res = await fetch(`${getApiBase()}/api/proxy?url=${encodeURIComponent(rssUrl)}`);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} from /api/proxy`);
+    }
+
     const xml = await res.text();
     const doc = new DOMParser().parseFromString(xml, "text/xml");
+
+    if (doc.querySelector("parsererror")) {
+      appLog("News RSS returned invalid XML (check /api/proxy response)", "ERROR");
+      box.innerHTML = "Error: Proxy did not return valid RSS XML.";
+      return;
+    }
+
     const items = Array.from(doc.querySelectorAll("item")).slice(0, 15);
     if (items.length > 0) {
       box.innerHTML = items
@@ -305,9 +325,10 @@ async function loadNewsPanel() {
         })
         .join("");
     } else {
-      box.innerHTML = "No new headlines or NSE announcements in the last 24 hours.";
+      box.innerHTML = "No new headlines or NSE announcements found.";
     }
   } catch (e) {
+    appLog(`News load failed: ${e.message}`, "ERROR");
     box.innerHTML = "Failed to load news: " + e.message;
   }
 }
@@ -318,16 +339,26 @@ async function pollAlertsBatch() {
   const bar = document.getElementById("alertFeedBar");
 
   try {
-    const candidates = Object.values(stockData)
-      .filter(r => Math.abs(r.pct) >= 0.5)
+    let candidates = Object.values(stockData)
+      .filter(r => Math.abs(r.pct) >= 0.5 && !checkedAlertSyms.has(r.symbol))
       .slice(0, 12)
       .map(r => r.symbol);
+
+    if (candidates.length === 0) {
+      checkedAlertSyms.clear();
+      candidates = Object.values(stockData)
+        .filter(r => Math.abs(r.pct) >= 0.5)
+        .slice(0, 12)
+        .map(r => r.symbol);
+    }
 
     if (!candidates.length) return;
 
     const triggered = [];
     for (const sym of candidates) {
+      checkedAlertSyms.add(sym);
       const res = await fetch(`${getApiBase()}/api/analyze-3gate?sym=${encodeURIComponent(sym)}`);
+      if (!res.ok) continue;
       const analysis = await res.json();
       if (analysis?.passed) {
         triggered.push(`${sym} (${analysis.pctToday >= 0 ? "+" : ""}${analysis.pctToday}% @ ₹${analysis.currentPrice})`);
@@ -338,7 +369,7 @@ async function pollAlertsBatch() {
     if (bar) {
       bar.textContent = triggered.length > 0
         ? `🚨 Triggered: ${triggered.join(", ")}`
-        : `Scanned ${candidates.length} movers • No new 3-Gate (60%–90% ATH Low + News) alerts in this batch`;
+        : `Scanned ${candidates.length} movers (${checkedAlertSyms.size} total) • No new 3-Gate alerts in this batch`;
     }
   } catch (e) {
     appLog(`Alert poll error: ${e.message}`, "ERROR");

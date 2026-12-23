@@ -10,8 +10,13 @@ const CORS_HEADERS = {
 const HEADERS = {
   "User-Agent":
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Accept": "application/json,application/rss+xml,application/xml,text/xml,*/*",
+  "Accept": "application/json,text/plain,*/*",
   "Accept-Language": "en-US,en;q=0.9"
+};
+
+const RSS_HEADERS = {
+  "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+  "Accept-Language": "en-IN,en;q=0.9"
 };
 
 const MIN_FALL_PCT = 50.0;
@@ -59,13 +64,6 @@ const NON_INDIAN_EXCHANGE_KEYWORDS = [
   "SHANGHAI", "KOSPI", "ASX", "TSX", "TORONTO", "EURONEXT", "DAX"
 ];
 
-const INDIAN_CONTEXT_KEYWORDS = [
-  "NSE", "BSE", "INDIA", "INDIAN", "MUMBAI", "SEBI", "NIFTY", "SENSEX",
-  "RS", "INR", "CRORE", "CR", "LAKH", "SHARES", "STOCK", "EQUITY",
-  "LIMITED", "LTD", "BOARD", "AGM", "EGM", "DIVIDEND", "QUARTERLY",
-  "Q1", "Q2", "Q3", "Q4", "FY25", "FY26", "FY27", "PROMOTER", "FILING"
-];
-
 const FALLBACK_ENTRIES = [
   { symbol: "RELIANCE", name: "RELIANCE INDUSTRIES" },
   { symbol: "TCS", name: "TATA CONSULTANCY SERVICES" },
@@ -105,6 +103,16 @@ const FALLBACK_ENTRIES = [
   { symbol: "SUZLON", name: "SUZLON ENERGY" },
   { symbol: "SOLARWORLD", name: "SOLARWORLD ENERGY SOLUTIONS" }
 ];
+
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...CORS_HEADERS
+    }
+  });
+}
 
 function formatDateDmy(tsSec) {
   const d = new Date(tsSec * 1000 + 5.5 * 3600 * 1000);
@@ -162,6 +170,11 @@ function escapeRegExpSafe(str) {
     out += specials.includes(ch) ? "\\" + ch : ch;
   }
   return out;
+}
+
+function hasWordMatch(upperText, keyword) {
+  const pattern = new RegExp(`(?:^|[^A-Z0-9])${escapeRegExpSafe(keyword)}(?:$|[^A-Z0-9])`);
+  return pattern.test(upperText);
 }
 
 function cleanCompanyName(rawName) {
@@ -330,36 +343,25 @@ function isStrictlyIndianNseNews(upperHeadline, sym, companyName) {
     return false;
   }
 
-  const symRegex = new RegExp(`(?:^|[^A-Z0-9])${escapedSym}(?:$|[^A-Z0-9])`);
-  let entityMatched = symRegex.test(upperHeadline);
+  let entityMatched = hasWordMatch(upperHeadline, sym);
 
   if (!entityMatched && companyName && companyName.length >= 4) {
-    const words = companyName.split(" ").filter(w => w.length >= 3);
+    const words = companyName.split(" ").filter(w => w.length >= 4);
     const shortName = words.slice(0, 2).join(" ");
-    if (shortName.length >= 5) {
-      const escapedCo = escapeRegExpSafe(shortName);
-      const coRegex = new RegExp(`(?:^|[^A-Z0-9])${escapedCo}(?:$|[^A-Z0-9])`);
-      entityMatched = coRegex.test(upperHeadline);
+    if (shortName.length >= 4) {
+      entityMatched = hasWordMatch(upperHeadline, shortName);
     }
   }
 
-  if (!entityMatched) return false;
-
-  const hasIndianContext =
-    upperHeadline.includes("₹") ||
-    INDIAN_CONTEXT_KEYWORDS.some(kw => {
-      const kwRegex = new RegExp(`(?:^|[^A-Z0-9])${escapeRegExpSafe(kw)}(?:$|[^A-Z0-9])`);
-      return kwRegex.test(upperHeadline);
-    });
-
-  return hasIndianContext;
+  return entityMatched;
 }
 
 async function checkGate1GlobalNews(sym, companyName = "") {
   const gHost = ["news", "google", "com"].join(".");
   const shortCo = companyName ? companyName.split(" ").slice(0, 2).join(" ") : "";
-  const queryTerm = shortCo && shortCo !== sym ? `("${sym}" OR "${shortCo}")` : `"${sym}"`;
-  const q = `${queryTerm} (NSE OR BSE OR India OR crore OR lakh OR share OR stock OR order OR dividend OR profit OR approval OR contract OR AGM OR JV) when:2d`;
+  const q = shortCo && shortCo !== sym
+    ? `"${sym}" OR "${shortCo}" stock NSE`
+    : `"${sym}" share OR stock NSE`;
 
   const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
   const todayStr = nowIst.toISOString().slice(0, 10);
@@ -371,7 +373,7 @@ async function checkGate1GlobalNews(sym, companyName = "") {
 
   try {
     const rssUrl = `https://${gHost}/rss/search?q=${encodeURIComponent(q)}&hl=en-IN&gl=IN&ceid=IN:en`;
-    const res = await fetch(rssUrl, { headers: HEADERS });
+    const res = await fetch(rssUrl, { headers: RSS_HEADERS });
     if (res.ok) {
       const xml = await res.text();
       const parts = xml.split("<item>");
@@ -401,8 +403,8 @@ async function checkGate1GlobalNews(sym, companyName = "") {
 
         const upper = headline.toUpperCase();
         if (!isStrictlyIndianNseNews(upper, sym, companyName)) continue;
-        if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
-        if (!GOOD_NEWS_KEYWORDS.some(g => upper.includes(g))) continue;
+        if (BAD_NEWS_KEYWORDS.some(b => hasWordMatch(upper, b))) continue;
+        if (!GOOD_NEWS_KEYWORDS.some(g => hasWordMatch(upper, g))) continue;
 
         const key = upper.slice(0, 65);
         if (seen.has(key)) continue;
@@ -728,21 +730,24 @@ function buildTelegramMessage(a, alertNum) {
 async function fetchMarketWideGoodNews(allEntries) {
   const gHost = ["news", "google", "com"].join(".");
   const queries = [
-    `(NSE OR BSE) India (order OR contract OR profit OR dividend OR approval OR JV OR AGM) when:2d`,
-    `(NSE OR BSE) stock India (bags OR wins OR surges OR bonus OR split OR acquisition) when:2d`
+    `NSE stock order OR contract OR profit`,
+    `NSE stock dividend OR bonus OR split`,
+    `NSE stock approval OR partnership OR acquisition`
   ];
 
   const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
   const todayStr = nowIst.toISOString().slice(0, 10);
   const yestStr = new Date(nowIst.getTime() - 86400000).toISOString().slice(0, 10);
 
-  const matchedMap = new Map();
+  const results = [];
+  const seenTitles = new Set();
 
   for (const q of queries) {
     try {
       const rssUrl = `https://${gHost}/rss/search?q=${encodeURIComponent(q)}&hl=en-IN&gl=IN&ceid=IN:en`;
-      const res = await fetch(rssUrl, { headers: HEADERS });
+      const res = await fetch(rssUrl, { headers: RSS_HEADERS });
       if (!res.ok) continue;
+
       const xml = await res.text();
       const parts = xml.split("<item>");
 
@@ -769,388 +774,90 @@ async function fetchMarketWideGoodNews(allEntries) {
         }
 
         const upper = headline.toUpperCase();
-        if (NON_INDIAN_EXCHANGE_KEYWORDS.some(b => upper.includes(b))) continue;
-        if (BAD_NEWS_KEYWORDS.some(b => upper.includes(b))) continue;
-        if (!GOOD_NEWS_KEYWORDS.some(g => upper.includes(g))) continue;
+        if (seenTitles.has(upper)) continue;
+        if (NON_INDIAN_EXCHANGE_KEYWORDS.some(badEx => upper.includes(badEx))) continue;
+        if (BAD_NEWS_KEYWORDS.some(b => hasWordMatch(upper, b))) continue;
+        if (!GOOD_NEWS_KEYWORDS.some(g => hasWordMatch(upper, g))) continue;
 
-        for (const entry of allEntries) {
-          if (matchedMap.has(entry.symbol)) continue;
-          if (isStrictlyIndianNseNews(upper, entry.symbol, entry.name)) {
-            matchedMap.set(entry.symbol, {
-              symbol: entry.symbol,
-              companyName: entry.name,
-              gate1: {
-                passed: true,
-                channels: [channel],
-                items: [
-                  {
-                    dayTag: pubDay === todayStr ? "TODAY" : "YESTERDAY",
-                    channel,
-                    headline,
-                    link: linkRaw,
-                    tsIst: formatIstFull(pubDate)
-                  }
-                ]
-              }
-            });
-            break;
-          }
-        }
+        const matchedEntry = allEntries.find(e => isStrictlyIndianNseNews(upper, e.symbol, e.name));
+        seenTitles.add(upper);
+
+        results.push({
+          symbol: matchedEntry ? matchedEntry.symbol : null,
+          companyName: matchedEntry ? matchedEntry.name : "",
+          dayTag: pubDay === todayStr ? "TODAY" : "YESTERDAY",
+          channel,
+          headline,
+          link: linkRaw,
+          tsIst: formatIstFull(pubDate)
+        });
       }
     } catch (e) {}
   }
 
-  return [...matchedMap.values()];
-}
-
-async function callTelegram(token, method, payload) {
-  try {
-    const host = ["api", "telegram", "org"].join(".");
-    const res = await fetch(`https://${host}/bot${token}/${method}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    });
-    const json = await res.json();
-    return json.ok ? json.result : { _error: json.description || "Telegram API error" };
-  } catch (e) {
-    return { _error: String(e.message || e) };
-  }
-}
-
-async function runBackgroundCronScan(env) {
-  const timestampIst = formatIstFull(new Date());
-  try {
-    const token = (env?.TELEGRAM_BOT_TOKEN || "").trim();
-    const chatId = (env?.TELEGRAM_CHAT_ID || "").trim();
-    if (!token || !chatId) {
-      return {
-        status: "skipped",
-        timestamp_ist: timestampIst,
-        reason: "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in Cloudflare Worker Secrets"
-      };
-    }
-
-    const allEntries = await getNseEntries();
-    if (!allEntries.length) {
-      return { status: "error", timestamp_ist: timestampIst, reason: "Empty NSE symbol list" };
-    }
-
-    const sliceSize = 300;
-    const totalSlices = Math.ceil(allEntries.length / sliceSize);
-    const minuteIdx = Math.floor(Date.now() / 60000);
-    const sliceIdx = minuteIdx % totalSlices;
-    const sliceEntries = allEntries.slice(sliceIdx * sliceSize, (sliceIdx + 1) * sliceSize);
-    const sliceSyms = sliceEntries.map(e => e.symbol);
-    const nameMap = new Map(sliceEntries.map(e => [e.symbol, e.name]));
-
-    const bulk = await fetchYahooBulk(sliceSyms);
-    const movers = (bulk.quotes || [])
-      .filter(q => q.pct >= MIN_TODAY_GAIN_PCT)
-      .sort((a, b) => b.pct - a.pct)
-      .map(q => q.symbol);
-
-    const todayStr = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
-    const chatInfo = await callTelegram(token, "getChat", { chat_id: chatId });
-    if (chatInfo?._error) {
-      return { status: "telegram_error", timestamp_ist: timestampIst, reason: chatInfo._error };
-    }
-
-    const pinned = chatInfo?.pinned_message || {};
-    const pinnedText = pinned.text || "";
-    const pinnedId = pinnedText.includes("ALERTED_") ? pinned.message_id : null;
-    let alerted = [];
-    if (pinnedText.includes(`ALERTED_${todayStr}:`)) {
-      const raw = pinnedText.split(`ALERTED_${todayStr}:`)[1].trim();
-      if (raw && raw !== "None") {
-        alerted = raw.split(",").map(s => s.trim().toUpperCase()).filter(Boolean);
-      }
-    }
-
-    const unalertedMovers = movers.filter(s => !alerted.includes(s)).slice(0, 25);
-    const newsChecks = await Promise.all(
-      unalertedMovers.map(async sym => ({
-        sym,
-        gate1: await checkGate1GlobalNews(sym, nameMap.get(sym) || "")
-      }))
-    );
-
-    const newsPassed = newsChecks.filter(x => x.gate1.passed);
-    const detectedChannels = new Set();
-    for (const item of newsPassed) {
-      for (const ch of item.gate1.channels) detectedChannels.add(ch);
-    }
-
-    let sharedNiftyBanner = "🟡 Nifty 50: Neutral";
-    const niftyChart = await fetchYahooChartSingle("^NSEI", "5d", "1d");
-    if (niftyChart?.meta?.regularMarketPrice) {
-      const np = Number(niftyChart.meta.regularMarketPrice);
-      const nCloses = (niftyChart.indicators?.quote?.[0]?.close || []).filter(v => typeof v === "number" && v > 0);
-      const npc = nCloses.length >= 2
-        ? nCloses[nCloses.length - 2]
-        : Number(niftyChart.meta.previousClose || niftyChart.meta.chartPreviousClose || np);
-      const npct = npc > 0 ? (((np - npc) / npc) * 100).toFixed(2) : "0.00";
-      const nIcon = Number(npct) >= 0 ? "🟢" : "🔴";
-      sharedNiftyBanner = `${nIcon} Nifty 50: ${np.toLocaleString("en-IN", { maximumFractionDigits: 1 })} (${Number(npct) >= 0 ? "+" : ""}${npct}%)`;
-    }
-
-    const sentSymbols = [];
-    const goodNewsReport = [];
-
-    for (const item of newsPassed.slice(0, 6)) {
-      if (alerted.includes(item.sym)) {
-        goodNewsReport.push({
-          symbol: item.sym,
-          headline: item.gate1.items[0]?.headline || "",
-          channel: item.gate1.items[0]?.channel || "",
-          result: "SKIPPED (Already alerted today)"
-        });
-        continue;
-      }
-
-      const analysis = await analyzeFull3Gate(
-        item.sym,
-        nameMap.get(item.sym) || "",
-        sharedNiftyBanner,
-        item.gate1
-      );
-
-      if (analysis?.gate1?.passed) {
-        alerted.push(item.sym);
-        sentSymbols.push(item.sym);
-
-        const gateStatusLabel = analysis.all3Passed
-          ? "ALL 3 GATES PASSED"
-          : analysis.gate2Pass
-          ? "GATE 1+2 PASSED | GATE 3 FAILED"
-          : "GATE 1 PASSED | GATE 2 & 3 FAILED";
-
-        goodNewsReport.push({
-          symbol: item.sym,
-          headline: item.gate1.items[0]?.headline || "",
-          channel: item.gate1.items[0]?.channel || "",
-          live_price: analysis.currentPrice,
-          pct_today: `+${analysis.pctToday}%`,
-          fall_pct: `-${analysis.fallPct}%`,
-          recovery_pct: `+${analysis.recoveryPct}%`,
-          gate_summary: `${analysis.gate1.passed ? "✅" : "🔴"} Gate 1 | ${analysis.gate2Pass ? "✅" : "🔴"} Gate 2 | ${analysis.gate3Pass ? "✅" : "🔴"} Gate 3`,
-          result: `SENT TO TELEGRAM (${gateStatusLabel})`,
-          rejected_reason: analysis.all3Passed ? "None" : analysis.reject_reasons.join(" | ")
-        });
-
-        const tracker = `📋 ALERTED_${todayStr}: ${alerted.join(", ")}`.slice(0, 4096);
-        if (pinnedId) {
-          await callTelegram(token, "editMessageText", { chat_id: chatId, message_id: pinnedId, text: tracker });
-        } else {
-          const s = await callTelegram(token, "sendMessage", { chat_id: chatId, text: tracker, disable_notification: true });
-          if (s?.message_id) {
-            await callTelegram(token, "pinChatMessage", { chat_id: chatId, message_id: s.message_id, disable_notification: true });
-          }
-        }
-        await callTelegram(token, "sendMessage", {
-          chat_id: chatId,
-          text: buildTelegramMessage(analysis, alerted.length).slice(0, 4096),
-          parse_mode: "HTML",
-          disable_web_page_preview: true
-        });
-      }
-    }
-
-    return {
-      status: "ok",
-      exchange: "NSE India Only",
-      active_filters: {
-        fall_range: `-${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%`,
-        recovery_range: `+${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%`,
-        min_today_gain: `>= +${MIN_TODAY_GAIN_PCT}%`
-      },
-      timestamp_ist: timestampIst,
-      slice: `${sliceIdx + 1}/${totalSlices}`,
-      symbols_in_slice: sliceSyms.length,
-      quotes_fetched: (bulk.quotes || []).length,
-      green_movers_found: movers.length,
-      news_checked: unalertedMovers.length,
-      good_news_stocks_count: newsPassed.length,
-      good_news_stocks_details: goodNewsReport,
-      channels_count: detectedChannels.size,
-      matched: sentSymbols.length > 0 ? `YES (${sentSymbols.join(", ")})` : "NO",
-      alerts_sent: sentSymbols
-    };
-  } catch (err) {
-    return { status: "error", timestamp_ist: timestampIst, reason: String(err?.stack || err?.message || err) };
-  }
-}
-
-async function handleFetch(request, env) {
-  try {
-    const reqUrl = new URL(request.url);
-    if (request.method === "OPTIONS") {
-      return new Response(null, { headers: CORS_HEADERS });
-    }
-
-    if (reqUrl.pathname === "/worker.js" || reqUrl.pathname.startsWith("/wrangler")) {
-      return new Response("Not Found", { status: 404, headers: CORS_HEADERS });
-    }
-
-    if (reqUrl.pathname === "/api/symbols") {
-      const entries = await getNseEntries();
-      return new Response(JSON.stringify({ exchange: "NSE India", symbols: entries.map(e => e.symbol), error: null }), {
-        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-      });
-    }
-
-    if (reqUrl.pathname === "/api/quotes") {
-      const raw = reqUrl.searchParams.get("syms") || "";
-      const syms = raw.split(",").map(s => s.trim().toUpperCase()).filter(Boolean).slice(0, 300);
-      const result = await fetchYahooBulk(syms);
-      return new Response(JSON.stringify(result), {
-        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-      });
-    }
-
-    if (reqUrl.pathname === "/api/analyze-3gate") {
-      const sym = (reqUrl.searchParams.get("sym") || "").trim().toUpperCase();
-      if (!sym) {
-        return new Response(JSON.stringify({ error: "Missing sym" }), {
-          status: 400,
-          headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-        });
-      }
-      const entries = await getNseEntries();
-      const found = entries.find(e => e.symbol === sym);
-      const analysis = await analyzeFull3Gate(sym, found?.name || "");
-      return new Response(JSON.stringify(analysis, null, 2), {
-        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-      });
-    }
-
-    if (reqUrl.pathname === "/api/good-news") {
-      const timestampIst = formatIstFull(new Date());
-      const allEntries = await getNseEntries();
-      const candidates = await fetchMarketWideGoodNews(allEntries);
-      const audited = [];
-      for (const item of candidates.slice(0, 12)) {
-        const analysis = await analyzeFull3Gate(item.symbol, item.companyName, "🟡 Nifty 50: Audit", item.gate1);
-        audited.push({
-          symbol: item.symbol,
-          company_name: item.companyName,
-          news_day: item.gate1.items[0]?.dayTag || "",
-          channel: item.gate1.items[0]?.channel || "",
-          headline: item.gate1.items[0]?.headline || "",
-          live_price: analysis?.currentPrice ?? null,
-          pct_today: analysis?.pctToday !== undefined ? `${analysis.pctToday >= 0 ? "+" : ""}${analysis.pctToday}%` : "N/A",
-          ipo_peak: analysis?.peakHigh ?? null,
-          post_high_low: analysis?.postHighLow ?? null,
-          fall_pct: analysis?.fallPct !== undefined ? `-${analysis.fallPct}%` : "N/A",
-          recovery_pct: analysis?.recoveryPct !== undefined ? `+${analysis.recoveryPct}%` : "N/A",
-          gate_summary: `${analysis?.gate1?.passed ? "✅" : "🔴"} Gate 1 | ${analysis?.gate2Pass ? "✅" : "🔴"} Gate 2 | ${analysis?.gate3Pass ? "✅" : "🔴"} Gate 3`,
-          status: analysis?.all3Passed ? "PASSED (ALL 3 GATES)" : "GATE 1 PASSED (PARTIAL)",
-          rejected_reason: analysis?.all3Passed
-            ? "None — Passed all 3 gates!"
-            : (analysis?.reject_reasons || ["Failed gate check"]).join(" | ")
-        });
-      }
-      return new Response(
-        JSON.stringify(
-          {
-            status: "ok",
-            exchange: "NSE India Only",
-            active_filters: {
-              fall_range: `-${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%`,
-              recovery_range: `+${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%`,
-              min_today_gain: `>= +${MIN_TODAY_GAIN_PCT}%`
-            },
-            timestamp_ist: timestampIst,
-            total_good_news_stocks_found: candidates.length,
-            audited_count: audited.length,
-            stocks: audited
-          },
-          null,
-          2
-        ),
-        { headers: { ...CORS_HEADERS, "Content-Type": "application/json" } }
-      );
-    }
-
-    if (reqUrl.pathname === "/api/test-telegram") {
-      const token = (env?.TELEGRAM_BOT_TOKEN || "").trim();
-      const chatId = (env?.TELEGRAM_CHAT_ID || "").trim();
-      if (!token || !chatId) {
-        return new Response(JSON.stringify({ status: "error", reason: "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID" }), {
-          status: 400,
-          headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-        });
-      }
-      const sym = (reqUrl.searchParams.get("sym") || "SOLARWORLD").trim().toUpperCase();
-      const entries = await getNseEntries();
-      const found = entries.find(e => e.symbol === sym);
-      let analysis = await analyzeFull3Gate(sym, found?.name || "SOLARWORLD ENERGY SOLUTIONS");
-      if (!analysis?.gate1?.passed) {
-        analysis = {
-          ...analysis,
-          passed: true,
-          all3Passed: true,
-          gate1: {
-            passed: true,
-            channels: ["scanx.trade"],
-            items: [
-              {
-                dayTag: "TODAY",
-                channel: "scanx.trade",
-                headline: `${sym} test alert: Gate 1 + Gate 2 + Gate 3 verification`,
-                link: `https://www.nseindia.com/get-quotes/equity?symbol=${encodeURIComponent(sym)}`,
-                tsIst: formatIstFull(new Date())
-              }
-            ]
-          },
-          gate2Pass: true,
-          gate3Pass: true,
-          reject_reasons: []
-        };
-      }
-      const sent = await callTelegram(token, "sendMessage", {
-        chat_id: chatId,
-        text: buildTelegramMessage(analysis, 1).slice(0, 4096),
-        parse_mode: "HTML",
-        disable_web_page_preview: true
-      });
-      return new Response(JSON.stringify({ status: "ok", message: "Test alert sent to Telegram!", symbol: sym, telegram_response: sent }, null, 2), {
-        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-      });
-    }
-
-    if (reqUrl.pathname === "/api/test-cron") {
-      const summary = await runBackgroundCronScan(env);
-      return new Response(JSON.stringify(summary, null, 2), {
-        headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-      });
-    }
-
-    if (reqUrl.pathname === "/api/proxy") {
-      const targetUrl = reqUrl.searchParams.get("url");
-      if (!targetUrl) return new Response("Missing url", { status: 400, headers: CORS_HEADERS });
-      const res = await fetch(targetUrl, { headers: HEADERS });
-      return new Response(await res.arrayBuffer(), {
-        status: res.status,
-        headers: { ...CORS_HEADERS, "Content-Type": res.headers.get("Content-Type") || "text/plain" }
-      });
-    }
-
-    if (env && env.ASSETS) return env.ASSETS.fetch(request);
-    return new Response("Not Found", { status: 404, headers: CORS_HEADERS });
-  } catch (err) {
-    return new Response(JSON.stringify({ error: String(err?.stack || err?.message || err) }), {
-      status: 500,
-      headers: { ...CORS_HEADERS, "Content-Type": "application/json" }
-    });
-  }
-}
-
-async function handleScheduled(event, env, ctx) {
-  ctx.waitUntil(runBackgroundCronScan(env));
+  return results;
 }
 
 export default {
-  fetch: handleFetch,
-  scheduled: handleScheduled
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    if (path === "/api/symbols") {
+      const entries = await getNseEntries();
+      return jsonResponse({ symbols: entries.map(e => e.symbol), entries });
+    }
+
+    if (path === "/api/quotes") {
+      const symsParam = url.searchParams.get("syms") || "";
+      const syms = symsParam
+        .split(",")
+        .map(s => s.trim().toUpperCase())
+        .filter(Boolean);
+      const data = await fetchYahooBulk(syms);
+      return jsonResponse(data);
+    }
+
+    if (path === "/api/analyze-3gate") {
+      const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
+      if (!sym) return jsonResponse({ error: "Missing sym parameter" }, 400);
+      const entries = await getNseEntries();
+      const found = entries.find(e => e.symbol === sym);
+      const analysis = await analyzeFull3Gate(sym, found?.name || "");
+      return jsonResponse(analysis);
+    }
+
+    if (path === "/api/proxy") {
+      const target = url.searchParams.get("url");
+      if (!target) return new Response("Missing url", { status: 400, headers: CORS_HEADERS });
+      try {
+        const upstream = await fetch(target, { headers: RSS_HEADERS });
+        const body = await upstream.text();
+        return new Response(body, {
+          status: upstream.status,
+          headers: {
+            "Content-Type": upstream.headers.get("Content-Type") || "application/xml; charset=utf-8",
+            ...CORS_HEADERS
+          }
+        });
+      } catch (err) {
+        return new Response(`Proxy error: ${err.message}`, { status: 502, headers: CORS_HEADERS });
+      }
+    }
+
+    if (path === "/api/scan-news") {
+      const entries = await getNseEntries();
+      const newsItems = await fetchMarketWideGoodNews(entries);
+      return jsonResponse({ count: newsItems.length, items: newsItems });
+    }
+
+    return jsonResponse({
+      status: "ok",
+      endpoints: ["/api/symbols", "/api/quotes", "/api/analyze-3gate", "/api/proxy", "/api/scan-news"]
+    });
+  }
 };
