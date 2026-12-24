@@ -1,4 +1,4 @@
-import { CORS_HEADERS, MIN_TODAY_GAIN_PCT } from "./config.js";
+import { CORS_HEADERS, MIN_TODAY_GAIN_PCT, MAX_TODAY_GAIN_PCT } from "./config.js";
 import {
   getNseEntries,
   fetchYahooBulk,
@@ -7,6 +7,7 @@ import {
 } from "./services.js";
 
 const memoryAlertCache = new Map();
+let memorySlotCursor = 0;
 
 function getTodayIstStr() {
   return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
@@ -14,7 +15,7 @@ function getTodayIstStr() {
 
 function isLiveNseMarketHours() {
   const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
-  const day = istNow.getUTCDay();
+  const day = istNow.getUTCDay(); // 0 = Sun, 6 = Sat
   if (day === 0 || day === 6) return false;
   const mins = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
   return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 30;
@@ -36,12 +37,24 @@ async function tgApi(env, method, payload = null) {
   return await res.json();
 }
 
-async function getAlertedState(env) {
-  const todayTag = `ALERTED_${getTodayIstStr()}`;
+async function getTrackerState(env, totalSlots) {
+  const todayStr = getTodayIstStr();
+  const todayTag = `ALERTED_${todayStr}`;
+
+  for (const key of memoryAlertCache.keys()) {
+    if (key !== todayTag) memoryAlertCache.delete(key);
+  }
+
   const fallbackSet = memoryAlertCache.get(todayTag) || new Set();
+  const defaultSlot = memorySlotCursor % Math.max(1, totalSlots);
 
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
-    return { todayTag, set: fallbackSet, messageId: null };
+    return {
+      todayTag,
+      set: fallbackSet,
+      nextSlot: defaultSlot,
+      messageId: null
+    };
   }
 
   try {
@@ -50,26 +63,67 @@ async function getAlertedState(env) {
     const pinnedText = pinned?.text || "";
 
     if (pinnedText.startsWith(todayTag)) {
-      const syms = pinnedText
-        .replace(todayTag, "")
-        .split(/[\s,]+/)
-        .map(s => s.trim().toUpperCase())
-        .filter(Boolean);
-      const merged = new Set([...fallbackSet, ...syms]);
+      const lines = pinnedText.split("\n");
+      let parsedSlot = defaultSlot;
+      const symTokens = [];
+
+      for (const line of lines.slice(1)) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("NEXT_SLOT:")) {
+          const val = parseInt(trimmed.split(":")[1], 10);
+          if (!Number.isNaN(val) && val >= 0) {
+            parsedSlot = val % Math.max(1, totalSlots);
+          }
+        } else {
+          const parts = trimmed.split(/[\s,]+/).map(s => s.trim().toUpperCase());
+          for (const p of parts) {
+            if (p && p !== "NONE") symTokens.push(p);
+          }
+        }
+      }
+
+      const merged = new Set([...fallbackSet, ...symTokens]);
       memoryAlertCache.set(todayTag, merged);
-      return { todayTag, set: merged, messageId: pinned.message_id };
+      memorySlotCursor = parsedSlot;
+
+      return {
+        todayTag,
+        set: merged,
+        nextSlot: parsedSlot,
+        messageId: pinned.message_id
+      };
+    }
+
+    // Automatically unpin and delete yesterday's tracker message for a fresh daily count
+    if (pinnedText.startsWith("ALERTED_") && !pinnedText.startsWith(todayTag) && pinned?.message_id) {
+      await tgApi(env, "unpinChatMessage", {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        message_id: pinned.message_id
+      });
+      await tgApi(env, "deleteMessage", {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        message_id: pinned.message_id
+      });
+      memorySlotCursor = 0;
     }
   } catch (e) {}
 
-  return { todayTag, set: fallbackSet, messageId: null };
+  return {
+    todayTag,
+    set: fallbackSet,
+    nextSlot: 0,
+    messageId: null
+  };
 }
 
-async function saveAlertedState(env, state) {
+async function saveTrackerState(env, state) {
   memoryAlertCache.set(state.todayTag, state.set);
+  memorySlotCursor = state.nextSlot;
+
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
 
   const listStr = [...state.set].join(", ");
-  const text = `${state.todayTag}\n${listStr || "NONE"}`.slice(0, 4000);
+  const text = `${state.todayTag}\nNEXT_SLOT:${state.nextSlot}\n${listStr || "NONE"}`.slice(0, 4000);
 
   try {
     if (state.messageId) {
@@ -96,86 +150,120 @@ async function saveAlertedState(env, state) {
   } catch (e) {}
 }
 
-async function sendTelegram(env, text) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
-    return { ok: false, error: "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in Cloudflare Secrets" };
-  }
-  try {
-    return await tgApi(env, "sendMessage", {
-      chat_id: env.TELEGRAM_CHAT_ID,
-      text: text.slice(0, 4096),
-      parse_mode: "HTML",
-      disable_web_page_preview: true
-    });
-  } catch (e) {
-    return { ok: false, error: String(e) };
-  }
-}
-
 async function runMinuteBatchScan(env) {
   const entries = await getNseEntries();
   if (!entries.length) return { scanned: 0, alertsSent: 0 };
 
   const liveMarket = isLiveNseMarketHours();
   const BATCH_SIZE = 300;
-  const totalSlices = Math.ceil(entries.length / BATCH_SIZE);
-  const sliceIndex = Math.floor(Date.now() / 60000) % totalSlices;
-  const start = sliceIndex * BATCH_SIZE;
-  const batch = entries.slice(start, start + BATCH_SIZE);
+  // Auto-scales total slots when NSE stock count grows
+  const totalSlots = Math.max(1, Math.ceil(entries.length / BATCH_SIZE));
 
+  const trackerState = await getTrackerState(env, totalSlots);
+  const currentSlot = trackerState.nextSlot % totalSlots;
+  const startIdx = currentSlot * BATCH_SIZE;
+  const batch = entries.slice(startIdx, startIdx + BATCH_SIZE);
+
+  // Step 1: Fetch quotes for all 300 stocks in current slot
   const { quotes, errors } = await fetchYahooBulk(batch.map(e => e.symbol));
+  const quoteMap = new Map(quotes.map(q => [q.symbol, q]));
 
-  const minThreshold = liveMarket ? MIN_TODAY_GAIN_PCT : 0;
-  const movers = quotes
-    .filter(q => q.pct >= minThreshold)
-    .sort((a, b) => b.pct - a.pct);
+  // Step 2: Walk strictly in sequential 1 -> 300 order and filter ONLY stocks between +1% and +10% (inclusive)
+  // No gap/open-vs-prevClose filtering—strictly based on current percentage change (+1.0% to +10.0%)
+  const orderedCandidates = [];
+  for (let i = 0; i < batch.length; i++) {
+    const item = batch[i];
+    const q = quoteMap.get(item.symbol);
+    if (!q) continue;
+    if (q.pct < MIN_TODAY_GAIN_PCT || q.pct > MAX_TODAY_GAIN_PCT) continue;
+    if (trackerState.set.has(item.symbol)) continue;
+    orderedCandidates.push({
+      slotPosition: i + 1, // #1 to #300 inside this slot
+      globalIndex: startIdx + i + 1,
+      symbol: item.symbol,
+      name: item.name,
+      pct: q.pct
+    });
+  }
 
-  const alertedState = await getAlertedState(env);
-  let alertsSent = 0;
-  let stateChanged = false;
-  const moverDiagnostics = [];
+  // Step 3: Deep-check all +1% to +10% candidates in strict 1 -> 300 order and save all matches into matchedQueue
+  const matchedQueue = [];
+  const diagnostics = [];
+  let deepCheckedCount = 0;
 
-  const candidates = movers.filter(m => !alertedState.set.has(m.symbol)).slice(0, 6);
+  for (const cand of orderedCandidates) {
+    deepCheckedCount++;
+    const result = await analyzeFull3Gate(cand.symbol, cand.name);
+    const pctInRange = result.pctToday >= MIN_TODAY_GAIN_PCT && result.pctToday <= MAX_TODAY_GAIN_PCT;
+    const allMatched = result.gate1?.passed && result.gate2Pass && result.gate3Pass && pctInRange;
 
-  for (const m of candidates) {
-    const entry = batch.find(e => e.symbol === m.symbol);
-    const result = await analyzeFull3Gate(m.symbol, entry?.name || "");
-
-    const offHoursQualified =
-      !liveMarket && result.gate1?.passed && result.gate2Pass && result.gate3Pass;
-
-    if (result.all3Passed || offHoursQualified) {
-      alertedState.set.add(m.symbol);
-      stateChanged = true;
-      const msg = buildTelegramMessage(result, alertedState.set.size);
-      await sendTelegram(env, msg);
-      alertsSent++;
-      moverDiagnostics.push({ symbol: m.symbol, pct: m.pct, status: "SENT" });
+    if (allMatched) {
+      trackerState.set.add(cand.symbol);
+      const alertNumberToday = trackerState.set.size;
+      const msg = buildTelegramMessage(result, alertNumberToday);
+      matchedQueue.push({
+        queueOrder: matchedQueue.length + 1,
+        slotPosition: cand.slotPosition,
+        symbol: cand.symbol,
+        pct: result.pctToday,
+        alertNum: alertNumberToday,
+        msg
+      });
+      diagnostics.push({
+        posInSlot: `${cand.slotPosition}/${batch.length}`,
+        symbol: cand.symbol,
+        pct: result.pctToday,
+        queueOrder: matchedQueue.length,
+        alertNum: alertNumberToday,
+        status: "QUEUED_AND_SENT"
+      });
     } else {
-      moverDiagnostics.push({
-        symbol: m.symbol,
-        pct: m.pct,
+      diagnostics.push({
+        posInSlot: `${cand.slotPosition}/${batch.length}`,
+        symbol: cand.symbol,
+        pct: result.pctToday,
         status: "REJECTED",
         reasons: result.reject_reasons
       });
     }
   }
 
-  if (stateChanged) {
-    await saveAlertedState(env, alertedState);
+  // Step 4: After completing the 1 -> 300 sweep, send ALL queued matches to Telegram in sequential order
+  let alertsSent = 0;
+  for (const qItem of matchedQueue) {
+    if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
+      const res = await tgApi(env, "sendMessage", {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        text: qItem.msg.slice(0, 4096),
+        parse_mode: "HTML",
+        disable_web_page_preview: true
+      });
+      if (res?.ok) alertsSent++;
+    }
   }
 
+  // Advance sequentially: Slot 1 -> Slot 2 -> ... -> Slot N -> Slot 1
+  trackerState.nextSlot = (currentSlot + 1) % totalSlots;
+  await saveTrackerState(env, trackerState);
+
   return {
+    dateIst: getTodayIstStr(),
     mode: liveMarket ? "LIVE_NSE_MARKET" : "24X7_OFF_HOURS",
-    slice: `${sliceIndex + 1}/${totalSlices}`,
+    gainFilterRange: `+${MIN_TODAY_GAIN_PCT}% to +${MAX_TODAY_GAIN_PCT}%`,
+    totalNseStocks: entries.length,
+    slotExecuted: `${currentSlot + 1}/${totalSlots}`,
+    nextSlotUp: `${trackerState.nextSlot + 1}/${totalSlots}`,
+    stockRange: `${startIdx + 1} to ${startIdx + batch.length}`,
     scanned: batch.length,
     quotesFetched: quotes.length,
-    moversFound: movers.length,
-    deepChecked: candidates.length,
+    inRangeCandidates: orderedCandidates.length,
+    deepChecked: deepCheckedCount,
+    matchedQueueCount: matchedQueue.length,
     alertsSent,
-    alertedTodayCount: alertedState.set.size,
+    alertedTodayCount: trackerState.set.size,
+    alertedSymbolsToday: [...trackerState.set],
     quoteErrors: errors.length ? errors : undefined,
-    diagnostics: moverDiagnostics
+    diagnostics
   };
 }
 
@@ -194,12 +282,21 @@ export default {
         const found = entries.find(e => e.symbol === sym);
         const result = await analyzeFull3Gate(sym, found?.name || "");
         const msg = buildTelegramMessage(result, 1);
-        const tgRes = await sendTelegram(env, msg);
+        const tgRes = await tgApi(env, "sendMessage", {
+          chat_id: env.TELEGRAM_CHAT_ID,
+          text: msg.slice(0, 4096),
+          parse_mode: "HTML",
+          disable_web_page_preview: true
+        });
         return Response.json({ symbol: sym, telegram: tgRes }, { headers: CORS_HEADERS });
       }
 
       const testMsg = `✅ <b>NSE 3-Gate Screener Connected!</b>\nTime: ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST`;
-      const tgRes = await sendTelegram(env, testMsg);
+      const tgRes = await tgApi(env, "sendMessage", {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        text: testMsg,
+        parse_mode: "HTML"
+      });
       return Response.json({ telegram: tgRes }, { headers: CORS_HEADERS });
     }
 
@@ -222,7 +319,7 @@ export default {
     return Response.json(
       {
         status: "ok",
-        mode: "Telegram Background Screener (300 stocks/min + 24/7 + Pinned State)",
+        mode: "Sequential 1->300 Screener (+1% to +10% Range, All Matches Queued)",
         cron: "Every 1 minute (* * * * *)",
         endpoints: ["/api/test-telegram", "/api/analyze-3gate", "/api/scan-news"]
       },
