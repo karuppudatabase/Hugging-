@@ -198,52 +198,44 @@ export async function fetchSharedNiftyBanner() {
   return "🟡 Nifty 50: Neutral";
 }
 
-export async function fetchBatchGainMap(symbols) {
+export async function fetchBatchGainMap(symbols, maxChecks = 28) {
   const gainMap = new Map();
-  if (!Array.isArray(symbols) || symbols.length === 0) {
+  if (!Array.isArray(symbols) || symbols.length === 0 || maxChecks <= 0) {
     return { gainMap, subrequestsUsed: 0 };
   }
 
   let subrequestsUsed = 0;
   const yHost = ["query1", "finance", "yahoo", "com"].join(".");
-  const chunkSize = 80;
+  const targets = symbols.slice(0, maxChecks);
 
-  for (let i = 0; i < symbols.length; i += chunkSize) {
-    const chunk = symbols.slice(i, i + chunkSize);
-    const tickers = chunk.map(s => `${s}.NS`).join(",");
-    const url = `https://${yHost}/v7/finance/quote?symbols=${encodeURIComponent(tickers)}`;
-
-    try {
-      subrequestsUsed++;
-      const res = await fetchWithTimeout(
-        url,
-        {
-          headers: {
-            "User-Agent": HEADERS["User-Agent"],
-            "Accept": "application/json,*/*",
-            "Accept-Language": "en-US,en;q=0.9"
-          }
-        },
-        4500
-      );
-
-      if (res.ok) {
+  await Promise.all(
+    targets.map(async sym => {
+      const url = `https://${yHost}/v8/finance/chart/${encodeURIComponent(sym + ".NS")}?interval=1d&range=2d`;
+      try {
+        subrequestsUsed++;
+        const res = await fetchWithTimeout(
+          url,
+          {
+            headers: {
+              "User-Agent": HEADERS["User-Agent"],
+              "Accept": "application/json,*/*",
+              "Accept-Language": "en-US,en;q=0.9"
+            }
+          },
+          4000
+        );
+        if (!res.ok) return;
         const json = await res.json();
-        const results = json?.quoteResponse?.result || [];
-        for (const q of results) {
-          const sym = String(q.symbol || "").replace(/\.NS$/i, "").toUpperCase();
-          const price = Number(q.regularMarketPrice || 0);
-          const prevClose = Number(q.regularMarketPreviousClose || 0);
-          const pct = prevClose > 0
-            ? Number((((price - prevClose) / prevClose) * 100).toFixed(2))
-            : Number((q.regularMarketChangePercent || 0).toFixed(2));
-          if (sym && price > 0) {
-            gainMap.set(sym, { price, prevClose, pctToday: pct });
-          }
+        const meta = json?.chart?.result?.[0]?.meta;
+        const price = Number(meta?.regularMarketPrice || 0);
+        const prevClose = Number(meta?.chartPreviousClose || meta?.previousClose || 0);
+        if (price > 0 && prevClose > 0) {
+          const pctToday = Number((((price - prevClose) / prevClose) * 100).toFixed(2));
+          gainMap.set(sym, { price, prevClose, pctToday });
         }
-      }
-    } catch (e) {}
-  }
+      } catch (e) {}
+    })
+  );
 
   return { gainMap, subrequestsUsed };
 }
@@ -325,7 +317,7 @@ export async function fetchMarketNewsCandidatesFirst(entries) {
 
   const debug = { feedStatuses: {}, rawItemsTotal: 0, matchedArticlesCount: 0 };
   let subrequestsUsed = 0;
-  const rawArticles = new Array();
+  const rawArticles = [];
   const seenHeadlines = new Set();
 
   await Promise.all(
@@ -418,9 +410,9 @@ export async function fetchMarketNewsCandidatesFirst(entries) {
           gate1: {
             passed: true,
             hasDealOrPromoter: false,
-            dealHeadlines: new Array(),
-            items: new Array(),
-            channels: new Array(),
+            dealHeadlines: [],
+            items: [],
+            channels: [],
             debug
           }
         });
@@ -462,10 +454,10 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
   const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
   const todayStr = nowIst.toISOString().slice(0, 10);
 
-  const matched = new Array();
+  const matched = [];
   const seen = new Set();
   const channels = new Set();
-  const dealMatches = new Array();
+  const dealMatches = [];
   const debug = { feedStatuses: {}, rawItems: 0 };
 
   const bQuery = `${sym} NSE share news`;
@@ -590,122 +582,160 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
   if (!maxChart) {
     return {
       passed: false,
-    alreadyHitSkippedCount: alreadyHitSkipped.length,
-    alreadyHitSkipped,
-    newNewsCandidatesCount: newNewsOnlyCandidates.length,
-    batchGainEvaluatedCount: gainMap.size,
-    gainFilterPassedCount: selectedGainCandidates.length,
-    deepChartCheckedCount: deepCheckedCount,
-    all3GatesPassedCount: all3GatesPassedStocks.length,
-    alertsSent,
-    subrequestsUsed: subrequestsActual,
-    telegramErrors: telegramErrors.length ? telegramErrors : undefined,
-    alertedTodayCount: trackerState.set.size,
-    alertedSymbolsToday: [...trackerState.set],
-    diagnostics
+      all3Passed: false,
+      symbol: sym,
+      companyName,
+      gate1,
+      gate2Pass: false,
+      gate3Pass: false,
+      subrequestsUsed,
+      reject_reasons: ["Yahoo historical chart unavailable"]
+    };
+  }
+
+  const ts = maxChart.timestamp || [];
+  const quote = maxChart.indicators?.quote?.[0] || {};
+  const closes = quote.close || [];
+  const highs = quote.high || [];
+
+  const lows = quote.low || [];
+  const volumes = quote.volume || [];
+
+  const validBars = [];
+  for (let i = 0; i < ts.length; i++) {
+    const c = closes[i];
+    if (typeof c === "number" && c > 0) {
+      validBars.push({
+        ts: ts[i],
+        close: c,
+        high: typeof highs[i] === "number" && highs[i] > 0 ? highs[i] : c,
+        low: typeof lows[i] === "number" && lows[i] > 0 ? lows[i] : c,
+        volume: typeof volumes[i] === "number" ? volumes[i] : 0
+      });
+    }
+  }
+
+  if (validBars.length < 2) {
+    return {
+      passed: false,
+      all3Passed: false,
+      symbol: sym,
+      companyName,
+      gate1,
+      gate2Pass: false,
+      gate3Pass: false,
+      subrequestsUsed,
+      reject_reasons: ["Insufficient historical price bars"]
+    };
+  }
+
+  const lastBar = validBars[validBars.length - 1];
+  const prevBar = validBars[validBars.length - 2];
+  const live = extractLatest24x7Price(intraChart, lastBar.close);
+  const price = live.price;
+  const prevClose = live.prevClose > 0 ? live.prevClose : prevBar.close;
+  const pctToday = prevClose > 0 ? Number((((price - prevClose) / prevClose) * 100).toFixed(2)) : 0;
+
+  let athIdx = 0;
+  for (let i = 1; i < validBars.length; i++) {
+    if (validBars[i].high > validBars[athIdx].high) {
+      athIdx = i;
+    }
+  }
+  const athPrice = Number(validBars[athIdx].high.toFixed(2));
+  const athDate = formatDateDmy(validBars[athIdx].ts);
+
+  let lowIdx = athIdx;
+  for (let i = athIdx; i < validBars.length; i++) {
+    if (validBars[i].low < validBars[lowIdx].low) {
+      lowIdx = i;
+    }
+  }
+  const lowPrice = Number(Math.min(validBars[lowIdx].low, price).toFixed(2));
+  const lowDate = formatDateDmy(validBars[lowIdx].ts);
+
+  const fallFromPeakPct = athPrice > 0 ? Number((((lowPrice - athPrice) / athPrice) * 100).toFixed(2)) : 0;
+  const absFallPct = Math.abs(fallFromPeakPct);
+  const recoveryPct = lowPrice > 0 ? Number((((price - lowPrice) / lowPrice) * 100).toFixed(2)) : 0;
+
+  const gainPass = pctToday >= MIN_TODAY_GAIN_PCT && pctToday <= MAX_TODAY_GAIN_PCT;
+  const gate2Pass = absFallPct >= MIN_FALL_PCT && absFallPct <= MAX_FALL_PCT;
+  const gate3Pass = recoveryPct >= MIN_RECOVERY_PCT && recoveryPct <= MAX_RECOVERY_PCT;
+  const all3Passed = Boolean(gate1.passed && gainPass && gate2Pass && gate3Pass);
+
+  const reject_reasons = [];
+  if (!gainPass) {
+    reject_reasons.push(
+      `Gain Range Failed: Today gain is ${pctToday}% (needs +${MIN_TODAY_GAIN_PCT}% to +${MAX_TODAY_GAIN_PCT}%)`
+    );
+  }
+  if (!gate2Pass) {
+    reject_reasons.push(
+      `Gate 2 Failed: Fall from Peak is ${fallFromPeakPct}% (needs -${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%)`
+    );
+  }
+  if (!gate3Pass) {
+    reject_reasons.push(
+      `Gate 3 Failed: Rebound from Low is +${recoveryPct}% (needs +${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%)`
+    );
+  }
+
+  const closeSeries = validBars.map(b => b.close);
+  const rsi14 = calcWilderRsi(closeSeries, 14);
+  const niftyBanner = sharedNiftyBanner || "🟡 Nifty 50: Neutral";
+
+  return {
+    passed: all3Passed,
+    all3Passed,
+    symbol: sym,
+    companyName,
+    price,
+    prevClose,
+    pctToday,
+    dayHigh: live.dayHigh,
+    dayLow: live.dayLow,
+    athPrice,
+    athDate,
+    lowPrice,
+    lowDate,
+    fallFromPeakPct,
+    recoveryPct,
+    rsi14,
+    niftyBanner,
+    gate1,
+    gainPass,
+    gate2Pass,
+    gate3Pass,
+    subrequestsUsed,
+    reject_reasons
   };
 }
 
-export default {
-  async fetch(request, env, ctx) {
-    if (request.method === "OPTIONS") {
-      return new Response(null, { headers: CORS_HEADERS });
-    }
+export function buildTelegramMessage(res, alertNumberToday = 1) {
+  const nameLine = res.companyName ? ` (${res.companyName})` : "";
+  const sign = res.pctToday >= 0 ? "+" : "";
+  const dealBadge = res.gate1?.hasDealOrPromoter ? " | 🔥 <b>DEAL / PROMOTER BUY</b>" : "";
 
-    const url = new URL(request.url);
+  const lines = [
+    `🚨 <b>#${alertNumberToday} NSE 3-GATE BREAKOUT ALERT</b>${dealBadge}`,
+    `📈 <b>${res.symbol}</b>${nameLine}`,
+    `💰 <b>Price:</b> ₹${res.price.toFixed(2)} (<b>${sign}${res.pctToday}%</b>) | Prev: ₹${res.prevClose.toFixed(2)}`,
+    `📊 <b>Day Range:</b> ₹${res.dayLow.toFixed(2)} – ₹${res.dayHigh.toFixed(2)} | <b>RSI(14):</b> ${res.rsi14 ?? "N/A"}`,
+    `🏔️ <b>Peak (ATH):</b> ₹${res.athPrice.toFixed(2)} (${res.athDate})`,
+    `🕳️ <b>Post-Peak Low:</b> ₹${res.lowPrice.toFixed(2)} (${res.lowDate})`,
+    `✅ <b>Gate 1 (News):</b> ${res.gate1?.items?.length || 0} positive NSE catalyst(s)`,
+    `✅ <b>Gate 2 (Drawdown):</b> ${res.fallFromPeakPct}% from peak (-65% to -95%)`,
+    `✅ <b>Gate 3 (Early Rebound):</b> +${res.recoveryPct}% off low (+2% to +18%)`,
+    `${res.niftyBanner}`,
+    ``,
+    `📰 <b>Top News Catalysts:</b>`
+  ];
 
-    if (url.pathname === "/api/top-news") {
-      const entries = await getNseEntries();
-      const newsRes = await fetchMarketNewsCandidatesFirst(entries);
-      return Response.json(
-        {
-          status: "ok",
-          istTime: new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) + " IST",
-          feedStatuses: newsRes.debug.feedStatuses,
-          totalRawHeadlines: newsRes.debug.rawItemsTotal,
-          matchedArticlesCount: newsRes.debug.matchedArticlesCount,
-          matchedStocksCount: newsRes.candidates.length,
-          stocksWithNews: newsRes.candidates.map(c => ({
-            symbol: c.symbol,
-            name: c.name,
-            isTopNews: c.isTopNews,
-            hasDealOrPromoter: c.gate1.hasDealOrPromoter,
-            headlines: c.gate1.items
-          }))
-        },
-        { headers: CORS_HEADERS }
-      );
-    }
-
-    if (url.pathname === "/api/test-telegram") {
-      const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
-      if (sym) {
-        const entries = await getNseEntries();
-        const found = entries.find(e => e.symbol === sym);
-        const result = await analyzeFull3Gate(sym, found?.name || "");
-        const msg = buildTelegramMessage(result, 1);
-        const tgRes = await tgApi(env, "sendMessage", {
-          chat_id: env.TELEGRAM_CHAT_ID,
-          text: msg.slice(0, 4096),
-          parse_mode: "HTML",
-          disable_web_page_preview: true
-        });
-        return Response.json(
-          {
-            symbol: sym,
-            all3Passed: result.all3Passed,
-            telegram: tgRes
-          },
-          { headers: CORS_HEADERS }
-        );
-      }
-
-      const testMsg = `✅ <b>NSE 24/7 News-First (New Only) -> +2.5% to +5.0% Gain -> All-3-Gates Screener Connected!</b>`;
-      const tgRes = await tgApi(env, "sendMessage", {
-        chat_id: env.TELEGRAM_CHAT_ID,
-        text: testMsg,
-        parse_mode: "HTML"
-      });
-      return Response.json({ telegram: tgRes }, { headers: CORS_HEADERS });
-    }
-
-    if (url.pathname === "/api/analyze-3gate") {
-      const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
-      if (!sym) {
-        return Response.json({ error: "Missing sym parameter" }, { status: 400, headers: CORS_HEADERS });
-      }
-      const entries = await getNseEntries();
-      const found = entries.find(e => e.symbol === sym);
-      const result = await analyzeFull3Gate(sym, found?.name || "");
-      return Response.json(result, { headers: CORS_HEADERS });
-    }
-
-    if (url.pathname === "/api/scan-news") {
-      try {
-        const summary = await run24x7NewsFirstThenStockScan(env);
-        return Response.json({ status: "ok", ...summary }, { headers: CORS_HEADERS });
-      } catch (err) {
-        return Response.json(
-          { status: "error", message: String(err), stack: err?.stack || "No stack trace" },
-          { status: 500, headers: CORS_HEADERS }
-        );
-      }
-    }
-
-    return Response.json(
-      {
-        status: "ok",
-        mode: "24/7 News-First (New Only) -> +2.5% to +5.0% Gain Filter -> Strict All-3-Gates Screener",
-        runs24x7: true,
-        strictAll3GatesOnly: true,
-        cron: "Every 1 minute (* * * * *)",
-        endpoints: ["/api/top-news", "/api/test-telegram", "/api/analyze-3gate", "/api/scan-news"]
-      },
-      { headers: CORS_HEADERS }
-    );
-  },
-
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(run24x7NewsFirstThenStockScan(env));
+  const items = res.gate1?.items || [];
+  for (const item of items.slice(0, 3)) {
+    const safeTitle = item.headline.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    lines.push(`• [${item.dayTag}] <i>${item.channel}</i>: <a href="${item.link}">${safeTitle}</a>`);
   }
-};
+
+  return lines.join("\n");
+}
