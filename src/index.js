@@ -2,6 +2,7 @@ import { CORS_HEADERS, MIN_TODAY_GAIN_PCT, MAX_TODAY_GAIN_PCT } from "./config.j
 import {
   getNseEntries,
   fetchYahooBulk,
+  fetchSharedNiftyBanner,
   analyzeFull3Gate,
   buildTelegramMessage
 } from "./services.js";
@@ -94,7 +95,7 @@ async function getTrackerState(env, totalSlots) {
       };
     }
 
-    // Automatically unpin and delete yesterday's tracker message for a fresh daily count
+    // Automatically unpin and delete yesterday's tracker message at midnight IST
     if (pinnedText.startsWith("ALERTED_") && !pinnedText.startsWith(todayTag) && pinned?.message_id) {
       await tgApi(env, "unpinChatMessage", {
         chat_id: env.TELEGRAM_CHAT_ID,
@@ -156,7 +157,6 @@ async function runMinuteBatchScan(env) {
 
   const liveMarket = isLiveNseMarketHours();
   const BATCH_SIZE = 300;
-  // Auto-scales total slots when NSE stock count grows
   const totalSlots = Math.max(1, Math.ceil(entries.length / BATCH_SIZE));
 
   const trackerState = await getTrackerState(env, totalSlots);
@@ -164,21 +164,40 @@ async function runMinuteBatchScan(env) {
   const startIdx = currentSlot * BATCH_SIZE;
   const batch = entries.slice(startIdx, startIdx + BATCH_SIZE);
 
-  // Step 1: Fetch quotes for all 300 stocks in current slot
-  const { quotes, errors } = await fetchYahooBulk(batch.map(e => e.symbol));
+  // Step 1: Fetch quotes for all 300 stocks + shared Nifty 50 banner (only 4 subrequests!)
+  const [{ quotes, errors }, sharedNiftyBanner] = await Promise.all([
+    fetchYahooBulk(batch.map(e => e.symbol)),
+    fetchSharedNiftyBanner()
+  ]);
   const quoteMap = new Map(quotes.map(q => [q.symbol, q]));
 
-  // Step 2: Walk strictly in sequential 1 -> 300 order and filter ONLY stocks between +1% and +10% (inclusive)
-  // No gap/open-vs-prevClose filtering—strictly based on current percentage change (+1.0% to +10.0%)
+  // Step 2: Walk strictly 1 -> 300:
+  //   a) First check +1% to +10% percentage range
+  //   b) Next check if stock ALREADY HIT today (skip if already hit so we save subrequests & never duplicate)
+  //   c) Queue remaining unhit stocks for Positive News check
   const orderedCandidates = [];
+  const alreadyHitSkipped = [];
+
   for (let i = 0; i < batch.length; i++) {
     const item = batch[i];
     const q = quoteMap.get(item.symbol);
     if (!q) continue;
+
+    // Filter 1: +1% to +10% gain range
     if (q.pct < MIN_TODAY_GAIN_PCT || q.pct > MAX_TODAY_GAIN_PCT) continue;
-    if (trackerState.set.has(item.symbol)) continue;
+
+    // Filter 2: Already hit today? Skip immediately and continue scanning remaining 1 -> 300
+    if (trackerState.set.has(item.symbol)) {
+      alreadyHitSkipped.push({
+        posInSlot: `${i + 1}/${batch.length}`,
+        symbol: item.symbol,
+        pct: q.pct
+      });
+      continue;
+    }
+
     orderedCandidates.push({
-      slotPosition: i + 1, // #1 to #300 inside this slot
+      slotPosition: i + 1,
       globalIndex: startIdx + i + 1,
       symbol: item.symbol,
       name: item.name,
@@ -186,18 +205,24 @@ async function runMinuteBatchScan(env) {
     });
   }
 
-  // Step 3: Deep-check all +1% to +10% candidates in strict 1 -> 300 order and save all matches into matchedQueue
+  // Step 3: Filter 3 — Check Positive News ONLY (1 subrequest per stock via Google News India RSS)
   const matchedQueue = [];
   const diagnostics = [];
-  let deepCheckedCount = 0;
+  let subrequestsUsedEstimate = 7;
+  let checkedCount = 0;
 
   for (const cand of orderedCandidates) {
-    deepCheckedCount++;
-    const result = await analyzeFull3Gate(cand.symbol, cand.name);
-    const pctInRange = result.pctToday >= MIN_TODAY_GAIN_PCT && result.pctToday <= MAX_TODAY_GAIN_PCT;
-    const allMatched = result.gate1?.passed && result.gate2Pass && result.gate3Pass && pctInRange;
+    if (subrequestsUsedEstimate > 45) break;
 
-    if (allMatched) {
+    const result = await analyzeFull3Gate(cand.symbol, cand.name, sharedNiftyBanner);
+    subrequestsUsedEstimate += result.skippedChartBecauseNoNews ? 1 : 3;
+    checkedCount++;
+
+    // Positive News Only Mode: if positive Indian NSE news is found (+1% to +10% gain & not yet hit today),
+    // queue it for Telegram (chart metrics & Gate 2/3 levels are still shown inside the message!)
+    const hasPositiveNews = Boolean(result.gate1?.passed);
+
+    if (hasPositiveNews) {
       trackerState.set.add(cand.symbol);
       const alertNumberToday = trackerState.set.size;
       const msg = buildTelegramMessage(result, alertNumberToday);
@@ -205,30 +230,30 @@ async function runMinuteBatchScan(env) {
         queueOrder: matchedQueue.length + 1,
         slotPosition: cand.slotPosition,
         symbol: cand.symbol,
-        pct: result.pctToday,
+        pct: result.pctToday || cand.pct,
         alertNum: alertNumberToday,
         msg
       });
       diagnostics.push({
         posInSlot: `${cand.slotPosition}/${batch.length}`,
         symbol: cand.symbol,
-        pct: result.pctToday,
-        queueOrder: matchedQueue.length,
+        pct: result.pctToday || cand.pct,
         alertNum: alertNumberToday,
-        status: "QUEUED_AND_SENT"
+        status: "QUEUED_AND_SENT",
+        newsCount: result.gate1.items.length
       });
     } else {
       diagnostics.push({
         posInSlot: `${cand.slotPosition}/${batch.length}`,
         symbol: cand.symbol,
-        pct: result.pctToday,
+        pct: cand.pct,
         status: "REJECTED",
-        reasons: result.reject_reasons
+        reasons: ["No positive Indian NSE news found today/yesterday"]
       });
     }
   }
 
-  // Step 4: After completing the 1 -> 300 sweep, send ALL queued matches to Telegram in sequential order
+  // Step 4: Send all queued positive-news matches in sequential order to Telegram
   let alertsSent = 0;
   for (const qItem of matchedQueue) {
     if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
@@ -242,22 +267,25 @@ async function runMinuteBatchScan(env) {
     }
   }
 
-  // Advance sequentially: Slot 1 -> Slot 2 -> ... -> Slot N -> Slot 1
+  // Step 5: Advance to next 300-stock slot every 1 minute
   trackerState.nextSlot = (currentSlot + 1) % totalSlots;
   await saveTrackerState(env, trackerState);
 
   return {
     dateIst: getTodayIstStr(),
     mode: liveMarket ? "LIVE_NSE_MARKET" : "24X7_OFF_HOURS",
-    gainFilterRange: `+${MIN_TODAY_GAIN_PCT}% to +${MAX_TODAY_GAIN_PCT}%`,
+    filterMode: "POSITIVE_NEWS_ONLY (+1% to +10%, Skip Already Hit Today)",
     totalNseStocks: entries.length,
     slotExecuted: `${currentSlot + 1}/${totalSlots}`,
     nextSlotUp: `${trackerState.nextSlot + 1}/${totalSlots}`,
     stockRange: `${startIdx + 1} to ${startIdx + batch.length}`,
     scanned: batch.length,
     quotesFetched: quotes.length,
-    inRangeCandidates: orderedCandidates.length,
-    deepChecked: deepCheckedCount,
+    alreadyHitSkippedCount: alreadyHitSkipped.length,
+    alreadyHitSkipped,
+    unhitInRangeCandidates: orderedCandidates.length,
+    newsCheckedCount: checkedCount,
+    subrequestsEstimated: subrequestsUsedEstimate,
     matchedQueueCount: matchedQueue.length,
     alertsSent,
     alertedTodayCount: trackerState.set.size,
@@ -291,7 +319,7 @@ export default {
         return Response.json({ symbol: sym, telegram: tgRes }, { headers: CORS_HEADERS });
       }
 
-      const testMsg = `✅ <b>NSE 3-Gate Screener Connected!</b>\nTime: ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST`;
+      const testMsg = `✅ <b>NSE Positive News Screener Connected!</b>\nTime: ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST`;
       const tgRes = await tgApi(env, "sendMessage", {
         chat_id: env.TELEGRAM_CHAT_ID,
         text: testMsg,
@@ -319,7 +347,7 @@ export default {
     return Response.json(
       {
         status: "ok",
-        mode: "Sequential 1->300 Screener (+1% to +10% Range, All Matches Queued)",
+        mode: "Positive News Only Screener (1->300, +1% to +10%, Skip Already Hit)",
         cron: "Every 1 minute (* * * * *)",
         endpoints: ["/api/test-telegram", "/api/analyze-3gate", "/api/scan-news"]
       },
