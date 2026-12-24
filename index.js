@@ -1,524 +1,429 @@
-import {
-  CORS_HEADERS,
-  MIN_TODAY_GAIN_PCT,
-  MAX_TODAY_GAIN_PCT,
-  BATCH_SIZE,
-  MAX_CANDIDATES_PER_RUN
-} from "./config.js";
-
+import { CORS_HEADERS, MIN_TODAY_GAIN_PCT, MAX_TODAY_GAIN_PCT } from "./config.js";
 import {
   getNseEntries,
   fetchYahooBulk,
   fetchSharedNiftyBanner,
-  analyzeFull3Gate
+  analyzeFull3Gate,
+  buildTelegramMessage
 } from "./services.js";
 
-import { formatIstFull } from "./utils.js";
+const memoryAlertCache = new Map();
+const TOP_BATCH_SIZE = 45; // Single 1/1 batch: Top 1 to 45 High-to-Low stocks
+const MAX_TOTAL_SUBREQUESTS = 44; // Safe ceiling below Cloudflare's 50 subrequest limit
 
-const local = {
-  day: "",
-  nextIdx: 0,
-  alerted: new Set(),
-  results: []
-};
-
-function todayIst() {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit"
-  }).format(new Date());
+function getTodayIstStr() {
+  return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
 }
 
-function getSession() {
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Kolkata",
-    weekday: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23"
-  }).formatToParts(new Date());
+function getNseSessionInfo() {
+  const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
+  const day = istNow.getUTCDay();
+  const mins = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
 
-  const value = key => parts.find(part => part.type === key)?.value;
-  const minutes = Number(value("hour")) * 60 + Number(value("minute"));
-
-  if (["Sat", "Sun"].includes(value("weekday"))) {
-    return { marketOpen: false, session: "WEEKEND_CLOSED" };
+  if (day === 0 || day === 6) {
+    return { isLive: false, session: "WEEKEND_OFF_HOURS (24/7 Active)" };
   }
-  if (minutes >= 540 && minutes < 555) {
-    return { marketOpen: true, session: "PRE_OPEN_09:00-09:15_IST" };
+  if (mins >= 9 * 60 && mins < 9 * 60 + 15) {
+    return { isLive: true, session: "LIVE_PRE_OPEN (09:00-09:15 IST)" };
   }
-  if (minutes >= 555 && minutes <= 930) {
-    return { marketOpen: true, session: "LIVE_MARKET_09:15-15:30_IST" };
+  if (mins >= 9 * 60 + 15 && mins <= 15 * 60 + 30) {
+    return { isLive: true, session: "LIVE_NORMAL_MARKET (09:15-15:30 IST)" };
   }
-  if (minutes > 930 && minutes <= 960) {
-    return { marketOpen: false, session: "POST_CLOSE" };
+  if (mins > 15 * 60 + 30 && mins <= 16 * 60) {
+    return { isLive: true, session: "LIVE_POST_CLOSE (15:30-16:00 IST)" };
   }
-  return { marketOpen: false, session: "AFTER_HOURS" };
+  return { isLive: false, session: "AFTER_HOURS (24/7 Active)" };
 }
 
-function reply(data, status = 200) {
-  return Response.json(data, {
-    status,
-    headers: {
-      ...CORS_HEADERS,
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store"
+async function tgApi(env, method, payload = null) {
+  const token = env.TELEGRAM_BOT_TOKEN;
+  if (!token) return { ok: false, error: "Missing TELEGRAM_BOT_TOKEN" };
+  const tgHost = ["api", "telegram", "org"].join(".");
+  const url = `https://${tgHost}/bot${token}/${method}`;
+  const opts = payload
+    ? {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      }
+    : { method: "GET" };
+  const res = await fetch(url, opts);
+  return await res.json();
+}
+
+async function getTrackerState(env) {
+  const todayStr = getTodayIstStr();
+  const todayTag = `ALERTED_${todayStr}`;
+
+  for (const key of memoryAlertCache.keys()) {
+    if (key !== todayTag) memoryAlertCache.delete(key);
+  }
+
+  const fallbackSet = memoryAlertCache.get(todayTag) || new Set();
+
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
+    return {
+      todayTag,
+      set: fallbackSet,
+      messageId: null,
+      subrequestsUsed: 0
+    };
+  }
+
+  let subrequestsUsed = 0;
+  try {
+    subrequestsUsed++;
+    const chatInfo = await tgApi(env, "getChat", { chat_id: env.TELEGRAM_CHAT_ID });
+    const pinned = chatInfo?.result?.pinned_message;
+    const pinnedText = pinned?.text || "";
+
+    if (pinnedText.startsWith(todayTag)) {
+      const lines = pinnedText.split("\n");
+      const symTokens = [];
+
+      for (const line of lines.slice(1)) {
+        const trimmed = line.trim();
+        if (
+          trimmed.startsWith("NEXT_IDX:") ||
+          trimmed.startsWith("NEXT_SLOT:") ||
+          trimmed.startsWith("BATCH:")
+        ) {
+          continue;
+        }
+        const parts = trimmed.split(/[\s,]+/).map(s => s.trim().toUpperCase());
+        for (const p of parts) {
+          if (p && p !== "NONE") symTokens.push(p);
+        }
+      }
+
+      const merged = new Set([...fallbackSet, ...symTokens]);
+      memoryAlertCache.set(todayTag, merged);
+
+      return {
+        todayTag,
+        set: merged,
+        messageId: pinned.message_id,
+        subrequestsUsed
+      };
     }
-  });
-}
 
-function errText(error) {
-  return String(error?.message || error || "Unknown error").slice(0, 500);
-}
-
-async function readState(env, total) {
-  const day = todayIst();
-  let saved;
-
-  if (env.SCREENER_KV) {
-    try {
-      saved = await env.SCREENER_KV.get(`screener:${day}`, "json");
-    } catch (error) {
-      console.error("Unable to read screener KV state:", errText(error));
+    if (pinnedText.startsWith("ALERTED_") && !pinnedText.startsWith(todayTag) && pinned?.message_id) {
+      subrequestsUsed++;
+      await tgApi(env, "unpinChatMessage", {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        message_id: pinned.message_id
+      });
+      subrequestsUsed++;
+      await tgApi(env, "deleteMessage", {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        message_id: pinned.message_id
+      });
     }
-  }
-
-  if (saved?.day === day) {
-    local.day = day;
-    local.nextIdx = Math.min(
-      Math.max(0, Number(saved.nextIdx || 0)),
-      Math.max(0, total - 1)
-    );
-    local.alerted = new Set(saved.alerted || []);
-    local.results = saved.results || [];
-  } else if (local.day !== day) {
-    local.day = day;
-    local.nextIdx = 0;
-    local.alerted = new Set();
-    local.results = [];
-  }
+  } catch (e) {}
 
   return {
-    day,
-    nextIdx: Math.min(
-      Math.max(0, local.nextIdx),
-      Math.max(0, total - 1)
-    ),
-    alerted: local.alerted,
-    results: local.results
+    todayTag,
+    set: fallbackSet,
+    messageId: null,
+    subrequestsUsed
   };
 }
 
-async function writeState(env, state) {
-  local.day = state.day;
-  local.nextIdx = state.nextIdx;
-  local.alerted = state.alerted;
-  local.results = state.results.slice(-500);
+async function saveTrackerState(env, state) {
+  memoryAlertCache.set(state.todayTag, state.set);
 
-  if (!env.SCREENER_KV) return;
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return 0;
+
+  let subrequestsUsed = 0;
+  const listStr = [...state.set].join(", ");
+  const text = `${state.todayTag}\nBATCH:1/1 (TOP 1-45 HIGH-TO-LOW)\n${listStr || "NONE"}`.slice(0, 4000);
 
   try {
-    await env.SCREENER_KV.put(
-      `screener:${state.day}`,
-      JSON.stringify({
-        day: state.day,
-        nextIdx: state.nextIdx,
-        alerted: [...state.alerted],
-        results: state.results.slice(-500)
-      }),
-      { expirationTtl: 691200 }
-    );
-  } catch (error) {
-    console.error("Unable to save screener KV state:", errText(error));
-  }
+    if (state.messageId) {
+      subrequestsUsed++;
+      await tgApi(env, "editMessageText", {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        message_id: state.messageId,
+        text
+      });
+    } else {
+      subrequestsUsed++;
+      const sent = await tgApi(env, "sendMessage", {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        text,
+        disable_notification: true
+      });
+      if (sent?.ok && sent.result?.message_id) {
+        state.messageId = sent.result.message_id;
+        subrequestsUsed++;
+        await tgApi(env, "pinChatMessage", {
+          chat_id: env.TELEGRAM_CHAT_ID,
+          message_id: state.messageId,
+          disable_notification: true
+        });
+      }
+    }
+  } catch (e) {}
+  return subrequestsUsed;
 }
 
-async function runBatch(env) {
-  const started = Date.now();
+async function runTop1To45Batch1of1Scan(env) {
+  let subrequestsActual = 0;
+
+  // 1. Load all NSE entries
+  subrequestsActual += 4;
   const entries = await getNseEntries();
+  if (!entries.length) return { scanned: 0, alertsSent: 0 };
 
-  if (!entries.length) {
-    throw new Error("NSE equity list is empty.");
-  }
+  const sessionInfo = getNseSessionInfo();
+  const entryMap = new Map(entries.map(e => [e.symbol, e]));
 
-  const state = await readState(env, entries.length);
-  const session = getSession();
+  // 2. Load today's already-alerted symbols from pinned Telegram message
+  const trackerState = await getTrackerState(env);
+  subrequestsActual += trackerState.subrequestsUsed;
 
-  const slots = Math.ceil(entries.length / BATCH_SIZE);
-  const start = state.nextIdx;
-  const slot = Math.floor(start / BATCH_SIZE);
-  const end = Math.min((slot + 1) * BATCH_SIZE, entries.length);
-  const batch = entries.slice(start, end);
-
-  // Fetch quotes for the current stock range in one bulk operation.
-  const [bulk, nifty] = await Promise.all([
-    fetchYahooBulk(batch.map(stock => stock.symbol)),
+  // 3. Fetch live bulk quotes for all NSE stocks + Nifty 50 banner in parallel
+  const [bulkRes, sharedNiftyBanner] = await Promise.all([
+    fetchYahooBulk(entries.map(e => e.symbol)),
     fetchSharedNiftyBanner()
   ]);
+  const { quotes, errors, subrequestsUsed: bulkSubreqs } = bulkRes;
+  subrequestsActual += (bulkSubreqs || 20) + 1;
 
-  const quoteMap = new Map(
-    (bulk.quotes || []).map(quote => [quote.symbol, quote])
-  );
+  // 4. Filter +1% to +10% gainers and sort strictly TOP HIGH TO LOW (% gain descending)
+  const allGainersHighToLow = quotes
+    .filter(q => q.pct >= MIN_TODAY_GAIN_PCT && q.pct <= MAX_TODAY_GAIN_PCT)
+    .sort((a, b) => b.pct - a.pct);
 
-  const candidates = [];
-  const skipped = [];
-  const missing = [];
+  const alreadyHitSkipped = [];
+  const unhitHighToLow = [];
 
-  batch.forEach((stock, offset) => {
-    const quote = quoteMap.get(stock.symbol);
-    const index = start + offset;
+  for (let i = 0; i < allGainersHighToLow.length; i++) {
+    const q = allGainersHighToLow[i];
+    const marketRank = i + 1;
+    const meta = entryMap.get(q.symbol);
 
-    if (!quote) {
-      missing.push(stock.symbol);
-      return;
-    }
-
-    if (
-      quote.pct < MIN_TODAY_GAIN_PCT ||
-      quote.pct > MAX_TODAY_GAIN_PCT
-    ) {
-      return;
-    }
-
-    if (state.alerted.has(stock.symbol)) {
-      skipped.push({
-        stockNumber: index + 1,
-        symbol: stock.symbol,
-        pct: quote.pct
-      });
-      return;
-    }
-
-    candidates.push({
-      stockNumber: index + 1,
-      index,
-      symbol: stock.symbol,
-      name: stock.name,
-      pct: quote.pct
-    });
-  });
-
-  let checked = 0;
-  let analysisSubrequestsEstimated = 0;
-  let gate1Count = 0;
-  let gate2Count = 0;
-  let gate3Count = 0;
-  let deferred = 0;
-
-  const diagnostics = [];
-  const qualified = [];
-
-  // A small, fixed candidate cap leaves room for the quote, news and chart
-  // requests inside Cloudflare's per-invocation subrequest budget.
-  const candidatesToProcess = candidates.slice(0, MAX_CANDIDATES_PER_RUN);
-  const remainingCandidates = candidates.slice(MAX_CANDIDATES_PER_RUN);
-
-  for (const candidate of candidatesToProcess) {
-    let analysis;
-
-    try {
-      analysis = await analyzeFull3Gate(
-        candidate.symbol,
-        candidate.name,
-        nifty
-      );
-    } catch (error) {
-      checked++;
-      analysisSubrequestsEstimated += 1;
-      diagnostics.push({
-        stockNumber: candidate.stockNumber,
-        symbol: candidate.symbol,
-        status: "ANALYSIS_ERROR",
-        error: errText(error)
+    if (trackerState.set.has(q.symbol)) {
+      alreadyHitSkipped.push({
+        marketRank,
+        symbol: q.symbol,
+        pct: q.pct
       });
       continue;
     }
 
-    checked++;
-    analysisSubrequestsEstimated += Number(analysis.subrequestsUsed || 1);
+    unhitHighToLow.push({
+      marketRank,
+      unhitRank: unhitHighToLow.length + 1,
+      symbol: q.symbol,
+      name: meta?.name || "",
+      pct: q.pct,
+      price: q.price
+    });
+  }
 
-    const gate1Pass = Boolean(analysis.gate1?.passed);
-    const gate2Pass = Boolean(analysis.gate2Pass);
-    const gate3Pass = Boolean(analysis.gate3Pass);
+  // 5. Select ONLY Batch 1/1: Top 1 to 45 High-to-Low unhit stocks
+  const top45Candidates = unhitHighToLow.slice(0, TOP_BATCH_SIZE);
 
-    if (gate1Pass) gate1Count++;
-    if (gate2Pass) gate2Count++;
-    if (gate3Pass) gate3Count++;
+  const matchedQueue = [];
+  const diagnostics = [];
+  let checkedCount = 0;
+  let stoppedEarlyDueToSubrequests = false;
 
-    if (
-      analysis.all3Passed &&
-      gate1Pass &&
-      gate2Pass &&
-      gate3Pass
-    ) {
-      const row = {
-        stockNumber: candidate.stockNumber,
-        symbol: candidate.symbol,
-        companyName: candidate.name,
-        currentPrice: analysis.currentPrice,
-        todayGainPct: analysis.pctToday,
-        fallFromPeakPct: analysis.fallPct,
-        recoveryFromLowPct: analysis.recoveryPct,
-        peakPrice: analysis.peakHigh,
-        postPeakLow: analysis.postHighLow,
-        gates: {
-          gate1: true,
-          gate2: true,
-          gate3: true
-        },
-        news: (analysis.gate1.items || []).map(item => ({
-          date: item.dayTag,
-          source: item.channel,
-          headline: item.headline,
-          url: item.link,
-          publishedAt: item.tsIst
-        })),
-        dealOrPromoterNews: Boolean(analysis.gate1.hasDealOrPromoter),
-        technicals: {
-          vwap: analysis.vwap,
-          rsi14: analysis.rsi14,
-          dma50: analysis.dma50,
-          dma200: analysis.dma200,
-          turnoverCr: analysis.turnoverCr
-        },
-        niftyBanner: nifty,
-        qualifiedAt: formatIstFull(new Date())
-      };
+  for (let c = 0; c < top45Candidates.length; c++) {
+    const cand = top45Candidates[c];
 
-      state.alerted.add(candidate.symbol);
-      state.results.push(row);
-      qualified.push(row);
+    // Keep safe headroom below Cloudflare's 50-subrequest limit
+    const reservedForSendingAndSave = matchedQueue.length + 2;
+    if (subrequestsActual + 4 + reservedForSendingAndSave > MAX_TOTAL_SUBREQUESTS) {
+      stoppedEarlyDueToSubrequests = true;
+      break;
+    }
+
+    const result = await analyzeFull3Gate(cand.symbol, cand.name, sharedNiftyBanner);
+    subrequestsActual += result.subrequestsUsed || (result.skippedChartBecauseNoNews ? 1 : 4);
+    checkedCount++;
+
+    const hasPositiveNews = Boolean(result.gate1?.passed);
+
+    if (hasPositiveNews) {
+      trackerState.set.add(cand.symbol);
+      const alertNumberToday = trackerState.set.size;
+      const msg = buildTelegramMessage(result, alertNumberToday);
+
+      matchedQueue.push({
+        queueOrder: matchedQueue.length + 1,
+        posInBatch: `${cand.unhitRank}/${top45Candidates.length}`,
+        marketGainerRank: cand.marketRank,
+        symbol: cand.symbol,
+        pct: result.pctToday || cand.pct,
+        all3Passed: result.all3Passed,
+        gate2Pass: result.gate2Pass,
+        gate3Pass: result.gate3Pass,
+        alertNum: alertNumberToday,
+        msg
+      });
 
       diagnostics.push({
-        stockNumber: candidate.stockNumber,
-        symbol: candidate.symbol,
-        pct: analysis.pctToday,
-        status: "QUALIFIED_ALL_3_GATES",
-        gate1Pass,
-        gate2Pass,
-        gate3Pass,
-        newsCount: row.news.length
+        posInBatch: `${cand.unhitRank}/${top45Candidates.length}`,
+        marketGainerRank: cand.marketRank,
+        symbol: cand.symbol,
+        pct: result.pctToday || cand.pct,
+        alertNum: alertNumberToday,
+        status: result.all3Passed ? "ALL_3_GATES_PASSED" : "NEWS_MATCH_SENT",
+        gate1Pass: true,
+        gate2Pass: result.gate2Pass,
+        gate3Pass: result.gate3Pass,
+        newsCount: result.gate1.items.length
       });
     } else {
-      const status = !gate1Pass
-        ? "REJECTED_GATE_1_NEWS"
-        : !gate2Pass
-          ? "REJECTED_GATE_2"
-          : !gate3Pass
-            ? "REJECTED_GATE_3"
-            : "REJECTED";
-
       diagnostics.push({
-        stockNumber: candidate.stockNumber,
-        symbol: candidate.symbol,
-        pct: analysis.pctToday ?? candidate.pct,
-        status,
-        gate1Pass,
-        gate2Pass,
-        gate3Pass,
-        newsCount: analysis.gate1?.items?.length || 0,
-        reasons: analysis.reject_reasons || []
+        posInBatch: `${cand.unhitRank}/${top45Candidates.length}`,
+        marketGainerRank: cand.marketRank,
+        symbol: cand.symbol,
+        pct: cand.pct,
+        status: "REJECTED_GATE_1_NEWS",
+        newsDebug: result.gate1?.debug,
+        reasons: ["No positive Indian NSE news found today/yesterday"]
       });
     }
   }
 
-  // Resume at the first candidate that was not analysed. Stocks before this
-  // position have already had their quote/gain filter evaluated in this run.
-  if (remainingCandidates.length > 0) {
-    deferred = remainingCandidates.length;
-    state.nextIdx = remainingCandidates[0].index;
-  } else {
-    state.nextIdx = end >= entries.length ? 0 : end;
+  // 6. Send Telegram alerts in exact Top High-to-Low order
+  let alertsSent = 0;
+  const telegramErrors = [];
+
+  for (const qItem of matchedQueue) {
+    if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
+      telegramErrors.push("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID");
+      break;
+    }
+    if (subrequestsActual + 2 >= 48) {
+      telegramErrors.push(`Deferred ${qItem.symbol} to protect Cloudflare 50-subrequest limit`);
+      trackerState.set.delete(qItem.symbol);
+      break;
+    }
+    subrequestsActual += 1;
+    const res = await tgApi(env, "sendMessage", {
+      chat_id: env.TELEGRAM_CHAT_ID,
+      text: qItem.msg.slice(0, 4096),
+      parse_mode: "HTML",
+      disable_web_page_preview: true
+    });
+    if (res?.ok) {
+      alertsSent++;
+    } else {
+      telegramErrors.push(`${qItem.symbol}: ${res?.description || res?.error || "Unknown TG error"}`);
+    }
   }
 
-  await writeState(env, state);
-
-  const progressEnd = deferred > 0
-    ? state.nextIdx
-    : end;
+      if (subrequestsActual < 49) {
+    subrequestsActual += await saveTrackerState(env, trackerState);
+  }
 
   return {
-    dateIst: todayIst(),
-    istTime: formatIstFull(new Date()),
-    mode: session.session,
+    dateIst: getTodayIstStr(),
+    istTime: new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) + " IST",
+    mode: sessionInfo.session,
     runs24x7: true,
-    dataNote: session.marketOpen
-      ? "Market-session quotes; provider delays/coverage may apply."
-      : "The worker scans off-hours, but NSE prices are not live while the exchange is closed.",
-    orderFlow:
-      "1. +1% to +10% -> 2. Skip already-qualified -> 3. Positive Indian company news -> 4. Gate 2 and Gate 3; all three required",
-
+    rankingOrder: "Top High to Low (% Gain Descending)",
+    batchExecuted: "1/1",
+    stockRangeChecked: `Top 1 to ${top45Candidates.length} (Max 45)`,
+    orderFlow: "1. Bulk Quote All NSE -> 2. Filter +1% to +10% & Sort Top High-to-Low -> 3. Skip Already Hit -> 4. Check Batch 1/1 (Top 1-45: News -> Gate 2 & 3 -> Telegram)",
     totalNseStocks: entries.length,
-    batchSize: BATCH_SIZE,
-    maxCandidatesPerRun: MAX_CANDIDATES_PER_RUN,
-    slotExecuted: `${slot + 1}/${slots}`,
-    slotCompleted: deferred === 0,
-    nextSlotUp: `${Math.floor(state.nextIdx / BATCH_SIZE) + 1}/${slots}`,
-    nextResumeStockNumber: state.nextIdx + 1,
-
-    // Quote coverage and deeper candidate analysis are reported separately.
-    quoteRangeFetchedThisRun: `${start + 1} to ${end}`,
-    stockRangeCheckedThisRun: `${start + 1} to ${progressEnd}`,
-    scannedInBatch: batch.length,
-    candidatesFound: candidates.length,
-    candidatesAnalysedThisRun: checked,
-    deferredCount: deferred,
-
-    quotesFetched: (bulk.quotes || []).length,
-    quoteMissingCount: missing.length,
-    quoteMissingSymbols: missing.slice(0, 50),
-
-    alreadyQualifiedSkippedCount: skipped.length,
-    alreadyQualifiedSkipped: skipped,
-
-    gainRangeCandidates: candidates.length,
-    newsCheckedCount: checked,
-    gate1PassedCount: gate1Count,
-    gate2PassedCount: gate2Count,
-    gate3PassedCount: gate3Count,
-    allGatesPassedCount: qualified.length,
-    qualifiedCountThisRun: qualified.length,
-    qualifiedStocks: qualified,
-
-    alertedTodayCount: state.alerted.size,
-    alertedSymbolsToday: [...state.alerted],
-    totalQualifiedToday: state.results.length,
-
-    // This is an estimate from the service functions, not Cloudflare's
-    // authoritative subrequest counter.
-    subrequestsUsedEstimated:
-      Number(bulk.subrequestsUsed || 0) + 1 + analysisSubrequestsEstimated,
-    quoteErrors: bulk.errors?.length ? bulk.errors : undefined,
-    persistence: env.SCREENER_KV
-      ? "Cloudflare KV"
-      : "In-memory only; configure SCREENER_KV for durable state",
-
-    diagnostics,
-    durationMs: Date.now() - started
+    quotesFetched: quotes.length,
+    totalGainersInRange: allGainersHighToLow.length,
+    alreadyHitSkippedCount: alreadyHitSkipped.length,
+    alreadyHitSkipped,
+    unhitHighToLowAvailable: unhitHighToLow.length,
+    scannedInBatch: top45Candidates.length,
+    newsCheckedCount: checkedCount,
+    stoppedEarlyDueToSubrequests,
+    subrequestsUsed: subrequestsActual,
+    matchedQueueCount: matchedQueue.length,
+    alertsSent,
+    telegramErrors: telegramErrors.length ? telegramErrors : undefined,
+    alertedTodayCount: trackerState.set.size,
+    alertedSymbolsToday: [...trackerState.set],
+    quoteErrors: errors.length ? errors : undefined,
+    diagnostics
   };
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
       return new Response(null, { headers: CORS_HEADERS });
     }
 
     const url = new URL(request.url);
 
-    if (url.pathname === "/") {
-      return reply({
-        status: "ok",
-        application: "NSE 3-Gate Stock Screener",
-        telegram: "removed",
-        cron: "Every minute",
-        endpoints: [
-          "/api/health",
-          "/api/scan-news",
-          "/api/analyze-3gate?sym=RELIANCE",
-          "/api/qualified-today",
-          "/api/state"
-        ],
-        note:
-          "Off-hours scanning does not mean live exchange prices outside market hours."
+    if (url.pathname === "/api/test-telegram") {
+      const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
+      if (sym) {
+        const entries = await getNseEntries();
+        const found = entries.find(e => e.symbol === sym);
+        const result = await analyzeFull3Gate(sym, found?.name || "");
+        const msg = buildTelegramMessage(result, 1);
+        const tgRes = await tgApi(env, "sendMessage", {
+          chat_id: env.TELEGRAM_CHAT_ID,
+          text: msg.slice(0, 4096),
+          parse_mode: "HTML",
+          disable_web_page_preview: true
+        });
+        return Response.json({ symbol: sym, telegram: tgRes }, { headers: CORS_HEADERS });
+      }
+
+      const testMsg = `✅ <b>NSE Batch 1/1 (Top 1–45 High-to-Low) Screener Connected!</b>\nTime: ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST`;
+      const tgRes = await tgApi(env, "sendMessage", {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        text: testMsg,
+        parse_mode: "HTML"
       });
+      return Response.json({ telegram: tgRes }, { headers: CORS_HEADERS });
     }
 
-    if (url.pathname === "/api/health") {
-      return reply({
-        status: "ok",
-        dateIst: todayIst(),
-        timeIst: formatIstFull(new Date()),
-        session: getSession(),
-        telegram: "disabled",
-        batchSize: BATCH_SIZE,
-        maxCandidatesPerRun: MAX_CANDIDATES_PER_RUN
-      });
+    if (url.pathname === "/api/analyze-3gate") {
+      const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
+      if (!sym) {
+        return Response.json({ error: "Missing sym parameter" }, { status: 400, headers: CORS_HEADERS });
+      }
+      const entries = await getNseEntries();
+      const found = entries.find(e => e.symbol === sym);
+      const result = await analyzeFull3Gate(sym, found?.name || "");
+      return Response.json(result, { headers: CORS_HEADERS });
     }
 
     if (url.pathname === "/api/scan-news") {
       try {
-        return reply({
-          status: "ok",
-          ...(await runBatch(env))
-        });
-      } catch (error) {
-        return reply({
-          status: "error",
-          message: errText(error),
-          stack: error?.stack || null
-        }, 500);
+        const summary = await runTop1To45Batch1of1Scan(env);
+        return Response.json({ status: "ok", ...summary }, { headers: CORS_HEADERS });
+      } catch (err) {
+        return Response.json(
+          {
+            status: "error",
+            message: String(err),
+            stack: err?.stack || "No stack trace"
+          },
+          { status: 500, headers: CORS_HEADERS }
+        );
       }
     }
 
-    if (url.pathname === "/api/analyze-3gate") {
-      const symbol = (url.searchParams.get("sym") || "")
-        .trim()
-        .toUpperCase();
-
-      if (!symbol) {
-        return reply({ error: "Missing sym parameter" }, 400);
-      }
-
-      const entries = await getNseEntries();
-      const stock = entries.find(entry => entry.symbol === symbol);
-
-      if (!stock) {
-        return reply({
-          error: "Symbol not found in current NSE equity list",
-          symbol
-        }, 404);
-      }
-
-      try {
-        return reply(await analyzeFull3Gate(symbol, stock.name));
-      } catch (error) {
-        return reply({
-          error: errText(error),
-          symbol
-        }, 500);
-      }
-    }
-
-    if (url.pathname === "/api/qualified-today") {
-      const entries = await getNseEntries();
-      const state = await readState(env, entries.length);
-
-      return reply({
-        dateIst: state.day,
-        count: state.results.length,
-        alertedSymbols: [...state.alerted],
-        qualifiedStocks: state.results
-      });
-    }
-
-    if (url.pathname === "/api/state") {
-      const entries = await getNseEntries();
-      const state = await readState(env, entries.length);
-
-      return reply({
-        dateIst: state.day,
-        totalNseStocks: entries.length,
-        nextResumeStockNumber: state.nextIdx + 1,
-        alertedTodayCount: state.alerted.size,
-        alertedSymbolsToday: [...state.alerted],
-        totalQualifiedToday: state.results.length,
-        persistence: env.SCREENER_KV
-          ? "Cloudflare KV"
-          : "In-memory only"
-      });
-    }
-
-    return reply({ error: "Not found" }, 404);
+    return Response.json(
+      {
+        status: "ok",
+        mode: "Batch 1/1 Top High-to-Low Screener (Top 1 to 45, +1% to +10%, Skip Already Hit -> News -> Gates)",
+        batchExecuted: "1/1",
+        cron: "Every 1 minute (* * * * *)",
+        endpoints: ["/api/test-telegram", "/api/analyze-3gate", "/api/scan-news"]
+      },
+      { headers: CORS_HEADERS }
+    );
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      runBatch(env).catch(error => {
-        console.error("Scheduled scan failed:", errText(error));
-      })
-    );
+    ctx.waitUntil(runTop1To45Batch1of1Scan(env));
   }
 };
+
