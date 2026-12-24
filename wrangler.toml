@@ -1,5 +1,12 @@
-# ...
-[vars]
-TELEGRAM_BOT_TOKEN = "9284390631:AAHmcpuTXPgluVzE6PsMzKCpewCpROjzxkk"
-TELEGRAM_CHAT_ID = "9164747625"
-# ...
+name = "nse-three-gate-screener"
+main = "index.js"
+compatibility_date = "2026-12-24"
+
+[triggers]
+crons = ["* * * * *"]
+
+# Recommended durable state:
+# Create a KV namespace, then uncomment and set its ID.
+# [[kv_namespaces]]
+# binding = "SCREENER_KV"
+# id = "YOUR_KV_NAMESPACE_ID"
