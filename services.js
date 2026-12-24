@@ -39,10 +39,10 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 4500) {
 export async function getNseEntries() {
   // Verified live GitHub NSE EQUITY_L.csv mirrors (never touches nseindia.com directly)
   const mirrors = [
-    "https://raw.githubusercontent.com/navikaran2/Schedule_data/main/EQUITY_L.csv",
-    "https://raw.githubusercontent.com/navikaran2/Schedule_data/master/EQUITY_L.csv",
-    "https://raw.githubusercontent.com/feroze/YFinance-stock-history/master/EQUITY_L.csv",
-    "https://raw.githubusercontent.com/pkjmesra/PKScreener/main/results/Data/EQUITY_L.csv"
+    "https://githubusercontent.com",
+    "https://githubusercontent.com",
+    "https://githubusercontent.com",
+    "https://githubusercontent.com"
   ];
 
   const results = await Promise.all(
@@ -100,7 +100,7 @@ async function getYahooAuth(forceRefresh = false) {
   try {
     subrequestsUsed++;
     const fcRes = await fetchWithTimeout(
-      "https://fc.yahoo.com",
+      "https://yahoo.com",
       {
         headers: {
           "User-Agent": HEADERS["User-Agent"],
@@ -128,7 +128,7 @@ async function getYahooAuth(forceRefresh = false) {
 
     subrequestsUsed++;
     const crumbRes = await fetchWithTimeout(
-      "https://query1.finance.yahoo.com/v1/test/getcrumb",
+      "https://yahoo.com",
       {
         headers: {
           "User-Agent": HEADERS["User-Agent"],
@@ -155,7 +155,7 @@ async function getYahooAuth(forceRefresh = false) {
 export async function fetchYahooChartSingle(sym, range = "10y", interval = "1d") {
   const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
   try {
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${interval}&range=${range}&includePrePost=true`;
+    const url = `https://yahoo.com{encodeURIComponent(ticker)}?interval=${interval}&range=${range}&includePrePost=true`;
     const res = await fetchWithTimeout(
       url,
       {
@@ -300,7 +300,7 @@ export function extractLatest24x7Price(chartResult, fallbackClose = 0) {
   }
   if (livePrice <= 0) livePrice = fallbackClose;
 
-  const prevClose = Number(
+    const prevClose = Number(
     (meta.chartPreviousClose || meta.previousClose || fallbackClose || livePrice).toFixed(2)
   );
 
@@ -591,7 +591,7 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
   const all3Passed = gate1.passed && gate2Pass && gate3Pass && todayGainPass;
 
   const rejectReasons = [];
-  if (!todayGainPass) {
+    if (!todayGainPass) {
     rejectReasons.push(`Gain Range Failed: Today gain is ${pctToday}% (needs +${MIN_TODAY_GAIN_PCT}% to +${MAX_TODAY_GAIN_PCT}%)`);
   }
   if (!gate2Pass) {
@@ -714,4 +714,92 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
     niftyBanner
   };
 }
+
+export function buildTelegramMessage(a, alertNum) {
+  const fmt = n => Number(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const liveInd = a.pctToday >= 0 ? "🟢" : "🔴";
+  const pctSign = a.pctToday >= 0 ? "+" : "";
+  const nseHost = ["www", "nseindia", "com"].join(".");
+  const nseLink = `https://${nseHost}/get-quotes/equity?symbol=${encodeURIComponent(a.symbol)}`;
+  const chCount = a.gate1.channels.length || 1;
+
+  const g1Top = a.gate1?.passed ? "✅ Gate 1 Passed" : "🔴 Gate 1 Failed";
+  const g2Top = a.gate2Pass ? "✅ Gate 2 Passed" : "🔴 Gate 2 Failed";
+  const g3Top = a.gate3Pass ? "✅ Gate 3 Passed" : "🔴 Gate 3 Failed";
+  const statusTag = a.all3Passed
+    ? "All 3 Gates Complete"
+    : a.gate2Pass
+    ? "Gate 1+2 Passed"
+    : "Gate 1 News Alert";
+
+  const dealBadgeLines = a.gate1?.hasDealOrPromoter
+    ? [`🏦 <b>BADGE: BULK / BLOCK DEAL &amp; PROMOTER BUYING DETECTED</b>`]
+    : [];
+
+  const g2LineIcon = a.gate2Pass ? "✅ Gate 2 Pass" : "🔴 Gate 2 Fail";
+  const g3LineIcon = a.gate3Pass ? "✅ Gate 3 Pass" : "🔴 Gate 3 Fail";
+
+  const newsLines = a.gate1.items
+    .map(it => {
+      const safeTitle = it.headline.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const link = it.link?.startsWith("http") ? it.link : nseLink;
+      const badgeTag = it.isDealOrPromoter ? "🏦 [DEAL/PROMOTER] " : "";
+      return `    🟢 ${badgeTag}[${it.dayTag} | ${it.channel}] <a href="${link}">${safeTitle}</a> [${it.tsIst}]`;
+    })
+    .join(NL);
+
+  const rejectLine = !a.all3Passed && a.reject_reasons?.length
+    ? [`  🔴 Reason: ${a.reject_reasons.join(" | ")}`]
+    : [];
+
+  const diffRs = Number((a.currentPrice - a.dayHigh).toFixed(2));
+  const diffPct = a.dayHigh > 0 ? Number((((a.currentPrice - a.dayHigh) / a.dayHigh) * 100).toFixed(2)) : 0;
+  const dhdInd = Math.abs(diffPct) <= 1.5 ? "🟢" : Math.abs(diffPct) <= 4.0 ? "🟡" : "🔴";
+  const vwapDiff = a.vwap > 0 ? Number((((a.currentPrice - a.vwap) / a.vwap) * 100).toFixed(2)) : 0;
+  const vwapState = a.currentPrice >= a.vwap ? "Above VWAP" : "Below VWAP";
+  const vwapInd = a.currentPrice > a.vwap ? "🟢" : a.currentPrice === a.vwap ? "🟡" : "🔴";
+  const volInd = a.buyPct >= 60 ? "🟢" : a.buyPct >= 45 ? "🟡" : "🔴";
+  const rvolInd = a.rvol >= 1.5 ? "🟢" : a.rvol >= 0.8 ? "🟡" : "🔴";
+
+  let dmaStatus = "Below 50 & 200 DMA";
+  let dmaInd = "🔴";
+  if (a.currentPrice > a.dma50 && a.currentPrice > a.dma200) {
+    dmaStatus = "Above 50 & 200 DMA";
+    dmaInd = "🟢";
+  } else if (a.currentPrice > a.dma200 || a.currentPrice > a.dma50) {
+    dmaStatus = a.currentPrice > a.dma200 ? "Above 200 DMA / Below 50 DMA" : "Above 50 DMA / Below 200 DMA";
+    dmaInd = "🟡";
+  }
+
+  const w52Ind = Math.abs(a.dist52w) <= 15 ? "🟢" : Math.abs(a.dist52w) <= 40 ? "🟡" : "🔴";
+
+  return [
+    `📉 Alert #${alertNum} Today (${chCount}/42 News Channels) | ${a.niftyBanner}`,
+    ``,
+    ...dealBadgeLines,
+    `${g1Top} | ${g2Top} | ${g3Top} (${statusTag})`,
+    `🔻 [-${a.fallPct}% Low] | ${liveInd} Live Price: ₹${fmt(a.currentPrice)} (${pctSign}${a.pctToday}% today) [24/7 Live Feed]`,
+    `• <b>${a.symbol}</b> (${pctSign}${a.pctToday}% today) | Live: ₹${fmt(a.currentPrice)}`,
+    `  ${a.gate1.passed ? "✅ Gate 1 Pass" : "🔴 Gate 1 Fail"} (Event / Good News - ${chCount} Channel(s) - Today & Yesterday):`,
+    newsLines || `    🔴 No qualifying Indian NSE news found in last 48h`,
+    `    🔗 <a href="${nseLink}">NSE Live Quote</a>`,
+    `  ${g2LineIcon} (Peak → Post-High Low): ₹${fmt(a.peakHigh)} (${a.peakDate}) → ₹${fmt(a.postHighLow)} (${a.lowDate}) [-${a.fallPct}% | -₹${fmt(a.dropRs)}]`,
+    `  🏛️ Listing → Peak: ₹${fmt(a.listPrice)} (${a.listDate}) → ₹${fmt(a.peakHigh)} (${a.peakDate}) [+${a.riseFromListPct}%]`,
+    `  ${g3LineIcon} (Low → Current): ₹${fmt(a.postHighLow)} → ₹${fmt(a.currentPrice)} (+${a.recoveryPct}% rebound)`,
+    ...rejectLine,
+    `  🟢 Today High: ₹${a.dayHigh} | 🔴 Today Low: ₹${a.dayLow}`,
+    `  🟢 Buy Vol: ${a.greenVol.toLocaleString("en-IN")} (${a.buyPct}%) | Val: ₹${a.buyValCr} Cr`,
+    `  🔴 Sell Vol: ${a.redVol.toLocaleString("en-IN")} (${a.sellPct}%) | Val: ₹${a.sellValCr} Cr`,
+    `  📊 Current Stock State:`,
+    `    ${dhdInd} Day High Dist: ${diffPct}% (₹${diffRs})`,
+    `    ${vwapInd} VWAP State: ${vwapState} (₹${fmt(a.vwap)} | ${vwapDiff >= 0 ? "+" : ""}${vwapDiff}%)`,
+    `    ${volInd} Volume Flow: ${a.buyPct}% Buy / ${a.sellPct}% Sell (Turnover: ₹${a.turnoverCr} Cr)`,
+    `    ${rvolInd} Relative Vol: ${a.rvol}x vs Prior Avg`,
+    `    ${dmaInd} DMA State: ${dmaStatus} (50D: ₹${fmt(a.dma50)} | 200D: ₹${fmt(a.dma200)})`,
+    `    🟡 14D RSI: ${a.rsi14 ?? "N/A"}`,
+    `    ${w52Ind} 52W Range: ₹${a.low52w} – ₹${a.high52w} (${a.dist52w}% from 52W High)`
+  ].join(NL);
+}
+
+
 
