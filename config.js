@@ -14,8 +14,9 @@ export const HEADERS = {
   "Accept-Language": "en-US,en;q=0.9"
 };
 
-// Gate 2: Peak-to-Low Drawdown Range (-65% to -95%)
-export const MIN_FALL_PCT = 65.0;
+// Gate 2: IPO/NSE Listing Start -> Peak Rally -> Peak-to-Low Drawdown (-60% to -95%)
+export const MIN_LISTING_TO_PEAK_PCT = 0.0;
+export const MIN_FALL_PCT = 60.0;
 export const MAX_FALL_PCT = 95.0;
 
 // Gate 3: Early Rebound from Post-High Low (+2% to +18%)
