@@ -38,8 +38,15 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 4500) {
 
 
 
-  export async function getNseEntries() {
-  // Check Cloudflare Edge Cache first (0 subrequests when cached)
+   
+
+  
+    
+
+
+        
+
+export async function getNseEntries() {
   const cache = caches.default;
   const cacheKey = new Request("https://nse-entries-cache.internal");
   const cachedRes = await cache.match(cacheKey);
@@ -50,10 +57,13 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 4500) {
     }
   }
 
+  const ghHost = ["raw", "githubusercontent", "com"].join(".");
+  const nseArchHost = ["nsearchives", "nseindia", "com"].join(".");
   const sources = [
-    "https://nseindia.com",
-    "https://githubusercontent.com",
-    "https://githubusercontent.com"
+    `https://${nseArchHost}/content/equities/EQUITY_L.csv`,
+    `https://${ghHost}/navikaran2/Schedule_data/main/EQUITY_L.csv`,
+    `https://${ghHost}/feroze/YFinance-stock-history/master/EQUITY_L.csv`,
+    `https://${ghHost}/pkjmesra/PKScreener/main/results/Data/EQUITY_L.csv`
   ];
 
   for (const csvUrl of sources) {
@@ -101,8 +111,9 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 4500) {
 
 export async function fetchYahooChartSingle(sym, range = "10y", interval = "1d") {
   const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
+  const yHost = ["query1", "finance", "yahoo", "com"].join(".");
   try {
-    const url = `https://yahoo.com{encodeURIComponent(ticker)}?interval=${interval}&range=${range}&includePrePost=true`;
+    const url = `https://${yHost}/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${interval}&range=${range}&includePrePost=true`;
     const res = await fetchWithTimeout(
       url,
       {
@@ -127,8 +138,7 @@ export async function fetchYahooChartSingle(sym, range = "10y", interval = "1d")
 export async function fetchYahooBulk(syms) {
   if (!syms || !syms.length) return { quotes: [], errors: [], subrequestsUsed: 0 };
 
-  // Uses /v8/finance/chart (never returns HTTP 401 crumb errors)
-  // Capped at 24 parallel quote subrequests per run so plenty of subrequests remain for Gate 1-3 & Telegram
+  const yHost = ["query1", "finance", "yahoo", "com"].join(".");
   const targetSyms = syms.slice(0, 24);
   const quotes = [];
   const errors = [];
@@ -137,7 +147,7 @@ export async function fetchYahooBulk(syms) {
   await Promise.all(
     targetSyms.map(async sym => {
       const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
-      const url = `https://yahoo.com{encodeURIComponent(ticker)}?interval=1d&range=2d&includePrePost=true`;
+      const url = `https://${yHost}/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=2d&includePrePost=true`;
       try {
         subrequestsUsed++;
         const res = await fetchWithTimeout(
@@ -187,7 +197,6 @@ export async function fetchYahooBulk(syms) {
 
   return { quotes, errors, subrequestsUsed };
 }
-
 
 
 export function extractLatest24x7Price(chartResult, fallbackClose = 0) {
