@@ -155,7 +155,7 @@ async function run24x7NewsFirstThenStockScan(env) {
   const trackerState = await getTrackerState(env);
   subrequestsActual += trackerState.subrequestsUsed;
 
-  // 1. First check news & skip already-alerted stocks (select NEW only)
+  // 1. First check news (Good vs Bad) & skip already-alerted stocks (select NEW only)
   const [newsScanRes, sharedNiftyBanner] = await Promise.all([
     fetchMarketNewsCandidatesFirst(entries),
     fetchSharedNiftyBanner()
@@ -175,8 +175,10 @@ async function run24x7NewsFirstThenStockScan(env) {
   }
 
   // 2. Select ONLY stocks with +2.5% to +5.0% increase
+  const remainingBudgetForQuotes = Math.max(0, MAX_TOTAL_SUBREQUESTS - subrequestsActual - 10);
   const { gainMap, subrequestsUsed: batchSubreqs } = await fetchBatchGainMap(
-    newNewsOnlyCandidates.map(c => c.symbol)
+    newNewsOnlyCandidates.map(c => c.symbol),
+    remainingBudgetForQuotes
   );
   subrequestsActual += batchSubreqs;
 
@@ -205,8 +207,16 @@ async function run24x7NewsFirstThenStockScan(env) {
       cand.prePctToday = q.pctToday;
       selectedGainCandidates.push(cand);
     } else {
-      cand.prePctToday = -999;
-      selectedGainCandidates.push(cand);
+      diagnostics.push({
+        symbol: cand.symbol,
+        isTopNews: cand.isTopNews,
+        pctToday: "QUOTE_UNAVAILABLE",
+        gate1Pass: true,
+        gate2Pass: "SKIPPED_NO_QUOTE",
+        gate3Pass: "SKIPPED_NO_QUOTE",
+        status: "SKIPPED_QUOTE_UNAVAILABLE",
+        reasons: ["Quote not fetched within subrequest budget or unavailable"]
+      });
     }
   }
 
@@ -230,7 +240,7 @@ async function run24x7NewsFirstThenStockScan(env) {
       diagnostics.push({
         symbol: cand.symbol,
         isTopNews: cand.isTopNews,
-        pctToday: result.pctToday ?? "N/A",
+        pctToday: result.pctToday ?? cand.prePctToday ?? "N/A",
         gate1Pass: Boolean(result.gate1?.passed),
         gate2Pass: Boolean(result.gate2Pass),
         gate3Pass: Boolean(result.gate3Pass),
@@ -296,7 +306,7 @@ async function run24x7NewsFirstThenStockScan(env) {
     mode: sessionInfo.session,
     runs24x7: true,
     strictAll3GatesOnly: true,
-    orderFlow: "1. News First (Skip Already Alerted -> New Only) -> 2. Select +2.5% to +5.0% Gain Only -> 3. Continue Gate 2 & Gate 3 -> 4. Send Telegram",
+    orderFlow: "1. News First (Good/Bad Tagged, Skip Already Alerted -> New Only) -> 2. Select +2.5% to +5.0% Gain Only -> 3. Continue Gate 2 & Gate 3 -> 4. Send Telegram",
     totalNseStocks: entries.length,
     newsFeedDebug,
     totalStocksWithNewsFound: newsCandidates.length,
