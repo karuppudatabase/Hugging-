@@ -15,16 +15,16 @@ export const HEADERS = {
 };
 
 // Gate 2: Peak-to-Low Drawdown Range (-50% to -95%)
-export const MIN_FALL_PCT = 50.0;
+export const MIN_FALL_PCT = 65.0;
 export const MAX_FALL_PCT = 95.0;
 
 // Gate 3: Early Rebound from Post-High Low (+2% to +25%)
 export const MIN_RECOVERY_PCT = 2.0;
-export const MAX_RECOVERY_PCT = 25.0;
+export const MAX_RECOVERY_PCT = 18.0;
 
 // Today's Gain Range (+1.0% to +10.0% inclusive)
 export const MIN_TODAY_GAIN_PCT = 1.0;
-export const MAX_TODAY_GAIN_PCT = 10.0;
+export const MAX_TODAY_GAIN_PCT = 5.0;
 
 export const DEAL_PROMOTER_KEYWORDS = [
   "BULK DEAL", "BLOCK DEAL", "PROMOTER BUYS", "PROMOTER BUYING",
