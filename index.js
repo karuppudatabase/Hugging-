@@ -156,7 +156,7 @@ async function run24x7NewsFirstThenStockScan(env) {
   subrequestsActual += trackerState.subrequestsUsed;
 
   const [newsScanRes, sharedNiftyBanner] = await Promise.all([
-    fetchMarketNewsCandidatesFirst(entries),
+    fetchMarketNewsCandidatesFirst(entries, false),
     fetchSharedNiftyBanner()
   ]);
   const { candidates: newsCandidates, debug: newsFeedDebug, subrequestsUsed: newsSubreqs } = newsScanRes;
@@ -189,6 +189,7 @@ async function run24x7NewsFirstThenStockScan(env) {
       diagnostics.push({
         symbol: cand.symbol,
         isTopNews: cand.isTopNews,
+        newsSentiment: cand.gate1?.overallSentiment || "GOOD NEWS",
         pctToday: result.pctToday ?? "N/A",
         gate1Pass: Boolean(result.gate1?.passed),
         gate2Pass: Boolean(result.gate2Pass),
@@ -230,6 +231,7 @@ async function run24x7NewsFirstThenStockScan(env) {
       alertsSent++;
       diagnostics.push({
         symbol: stock.symbol,
+        newsSentiment: stock.gate1?.overallSentiment || "GOOD NEWS",
         pctToday: stock.pctToday,
         alertNum: alertNumberToday,
         status: "ALL_3_GATES_PASSED_SENT",
@@ -254,7 +256,7 @@ async function run24x7NewsFirstThenStockScan(env) {
     mode: sessionInfo.session,
     runs24x7: true,
     strictAll3GatesOnly: true,
-    orderFlow: "1. Top News + Market News First -> 2. Match NSE Stocks -> 3. Verify ALL 3 GATES (+1% to +10% Gain + Gate 1 + Gate 2 + Gate 3) -> 4. Sort High-to-Low & Send Telegram",
+    orderFlow: "1. Top News + Market News First (Good/Bad Tagged) -> 2. Match NSE Stocks -> 3. Verify ALL 3 GATES (+1% to +10% Gain + Gate 1 + Gate 2 + Gate 3) -> 4. Sort High-to-Low & Send Telegram",
     totalNseStocks: entries.length,
     newsFeedDebug,
     totalStocksWithNewsFound: newsCandidates.length,
@@ -281,7 +283,7 @@ export default {
 
     if (url.pathname === "/api/top-news") {
       const entries = await getNseEntries();
-      const newsRes = await fetchMarketNewsCandidatesFirst(entries);
+      const newsRes = await fetchMarketNewsCandidatesFirst(entries, true);
       return Response.json(
         {
           status: "ok",
@@ -292,14 +294,16 @@ export default {
           matchedStocksCount: newsRes.candidates.length,
           stocksWithNews: newsRes.candidates.map(c => ({
             symbol: c.symbol,
+            
             name: c.name,
+            overallSentiment: c.gate1.overallSentiment,
+            goodNewsCount: c.gate1.goodCount,
+            badNewsCount: c.gate1.badCount,
             isTopNews: c.isTopNews,
             hasDealOrPromoter: c.gate1.hasDealOrPromoter,
             headlines: c.gate1.items
           }))
         },
-
-
         { headers: CORS_HEADERS }
       );
     }
@@ -317,10 +321,18 @@ export default {
           parse_mode: "HTML",
           disable_web_page_preview: true
         });
-        return Response.json({ symbol: sym, all3Passed: result.all3Passed, telegram: tgRes }, { headers: CORS_HEADERS });
+        return Response.json(
+          {
+            symbol: sym,
+            overallSentiment: result.gate1?.overallSentiment,
+            all3Passed: result.all3Passed,
+            telegram: tgRes
+          },
+          { headers: CORS_HEADERS }
+        );
       }
 
-      const testMsg = `✅ <b>NSE 24/7 Top News + Strict All-3-Gates Screener Connected!</b>\nOnly stocks passing Gate 1 + Gate 2 + Gate 3 will trigger alerts.`;
+      const testMsg = `✅ <b>NSE 24/7 Top News (Good/Bad Tagged) + Strict All-3-Gates Screener Connected!</b>\nOnly stocks with Good News passing Gate 1 + Gate 2 + Gate 3 will trigger alerts.`;
       const tgRes = await tgApi(env, "sendMessage", {
         chat_id: env.TELEGRAM_CHAT_ID,
         text: testMsg,
@@ -355,7 +367,7 @@ export default {
     return Response.json(
       {
         status: "ok",
-        mode: "24/7 Active Top-News-First -> Stock-Second Screener (Strict All 3 Gates Passed Only)",
+        mode: "24/7 Active Top-News-First (Good/Bad Tagged) -> Stock-Second Screener (Strict All 3 Gates Only)",
         runs24x7: true,
         strictAll3GatesOnly: true,
         cron: "Every 1 minute (* * * * *)",
