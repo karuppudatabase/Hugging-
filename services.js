@@ -244,7 +244,6 @@ export async function fetchBatchGainMap(symbols, maxChecks = 27) {
 
   return { gainMap, subrequestsUsed };
 }
-
 export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, companyName) {
   if (NON_INDIAN_EXCHANGE_KEYWORDS.some(badEx => upperHeadline.includes(badEx))) {
     return false;
@@ -255,7 +254,6 @@ export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, compan
     return false;
   }
 
-  // Exact ticker match OR at least 2-word company name match (prevents "Motilal Oswal" matching OSWALAGRO)
   let entityMatched = hasWordMatch(upperHeadline, sym);
   if (!entityMatched && companyName && companyName.length >= 4) {
     const words = companyName.split(" ").filter(w => w.length >= 3);
@@ -525,7 +523,6 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
       if (!isStrictlyIndianNseNews(upper, channel.toUpperCase(), sym, companyName)) continue;
       if (BAD_NEWS_KEYWORDS.some(b => hasWordMatch(upper, b))) continue;
       if (!GOOD_NEWS_KEYWORDS.some(g => hasWordMatch(upper, g))) continue;
-
       const isDealOrPromoter = DEAL_PROMOTER_KEYWORDS.some(d => hasWordMatch(upper, d));
       if (isDealOrPromoter) dealMatches.push(headline);
 
@@ -584,7 +581,6 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
   subrequestsUsed += 2;
 
   let maxChart = chart10y;
-  if (!maxChart) {
   if (!maxChart) {
     maxChart = await fetchYahooChartSingle(sym, "2y", "1d");
     subrequestsUsed += 1;
@@ -863,3 +859,5 @@ export function buildTelegramMessage(res, alertNumberToday = 1) {
 
   return lines.join("\n");
 }
+
+
