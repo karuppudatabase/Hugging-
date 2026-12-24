@@ -8,7 +8,7 @@ import {
 } from "./services.js";
 
 const memoryAlertCache = new Map();
-let memorySlotCursor = 0;
+let memoryIndexCursor = 0;
 
 function getTodayIstStr() {
   return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
@@ -38,7 +38,7 @@ async function tgApi(env, method, payload = null) {
   return await res.json();
 }
 
-async function getTrackerState(env, totalSlots) {
+async function getTrackerState(env, totalStocks) {
   const todayStr = getTodayIstStr();
   const todayTag = `ALERTED_${todayStr}`;
 
@@ -47,13 +47,14 @@ async function getTrackerState(env, totalSlots) {
   }
 
   const fallbackSet = memoryAlertCache.get(todayTag) || new Set();
-  const defaultSlot = memorySlotCursor % Math.max(1, totalSlots);
+  const safeTotal = Math.max(1, totalStocks);
+  const defaultIdx = memoryIndexCursor % safeTotal;
 
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
     return {
       todayTag,
       set: fallbackSet,
-      nextSlot: defaultSlot,
+      nextIdx: defaultIdx,
       messageId: null
     };
   }
@@ -65,15 +66,20 @@ async function getTrackerState(env, totalSlots) {
 
     if (pinnedText.startsWith(todayTag)) {
       const lines = pinnedText.split("\n");
-      let parsedSlot = defaultSlot;
+      let parsedIdx = defaultIdx;
       const symTokens = [];
 
       for (const line of lines.slice(1)) {
         const trimmed = line.trim();
-        if (trimmed.startsWith("NEXT_SLOT:")) {
+        if (trimmed.startsWith("NEXT_IDX:")) {
           const val = parseInt(trimmed.split(":")[1], 10);
           if (!Number.isNaN(val) && val >= 0) {
-            parsedSlot = val % Math.max(1, totalSlots);
+            parsedIdx = val % safeTotal;
+          }
+        } else if (trimmed.startsWith("NEXT_SLOT:")) {
+          const val = parseInt(trimmed.split(":")[1], 10);
+          if (!Number.isNaN(val) && val >= 0) {
+            parsedIdx = (val * 300) % safeTotal;
           }
         } else {
           const parts = trimmed.split(/[\s,]+/).map(s => s.trim().toUpperCase());
@@ -85,12 +91,12 @@ async function getTrackerState(env, totalSlots) {
 
       const merged = new Set([...fallbackSet, ...symTokens]);
       memoryAlertCache.set(todayTag, merged);
-      memorySlotCursor = parsedSlot;
+      memoryIndexCursor = parsedIdx;
 
       return {
         todayTag,
         set: merged,
-        nextSlot: parsedSlot,
+        nextIdx: parsedIdx,
         messageId: pinned.message_id
       };
     }
@@ -105,26 +111,26 @@ async function getTrackerState(env, totalSlots) {
         chat_id: env.TELEGRAM_CHAT_ID,
         message_id: pinned.message_id
       });
-      memorySlotCursor = 0;
+      memoryIndexCursor = 0;
     }
   } catch (e) {}
 
   return {
     todayTag,
     set: fallbackSet,
-    nextSlot: 0,
+    nextIdx: 0,
     messageId: null
   };
 }
 
 async function saveTrackerState(env, state) {
   memoryAlertCache.set(state.todayTag, state.set);
-  memorySlotCursor = state.nextSlot;
+  memoryIndexCursor = state.nextIdx;
 
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
 
   const listStr = [...state.set].join(", ");
-  const text = `${state.todayTag}\nNEXT_SLOT:${state.nextSlot}\n${listStr || "NONE"}`.slice(0, 4000);
+  const text = `${state.todayTag}\nNEXT_IDX:${state.nextIdx}\n${listStr || "NONE"}`.slice(0, 4000);
 
   try {
     if (state.messageId) {
@@ -159,35 +165,44 @@ async function runMinuteBatchScan(env) {
   const BATCH_SIZE = 300;
   const totalSlots = Math.max(1, Math.ceil(entries.length / BATCH_SIZE));
 
-  const trackerState = await getTrackerState(env, totalSlots);
-  const currentSlot = trackerState.nextSlot % totalSlots;
-  const startIdx = currentSlot * BATCH_SIZE;
-  const batch = entries.slice(startIdx, startIdx + BATCH_SIZE);
+  const trackerState = await getTrackerState(env, entries.length);
+  const startCursor = trackerState.nextIdx % entries.length;
+  const currentSlot = Math.floor(startCursor / BATCH_SIZE);
+  const slotStartIdx = currentSlot * BATCH_SIZE;
+  const slotEndIdx = Math.min(slotStartIdx + BATCH_SIZE, entries.length);
 
-  // Step 1: Fetch quotes for all 300 stocks + shared Nifty 50 banner (only 4 subrequests!)
+  // Slice from exact resume position up to the end of the current 300-stock slot
+  const remainingInSlot = entries.slice(startCursor, slotEndIdx);
+
+  // Fetch quotes for remaining stocks in this slot + shared Nifty 50 banner
   const [{ quotes, errors }, sharedNiftyBanner] = await Promise.all([
-    fetchYahooBulk(batch.map(e => e.symbol)),
+    fetchYahooBulk(remainingInSlot.map(e => e.symbol)),
     fetchSharedNiftyBanner()
   ]);
   const quoteMap = new Map(quotes.map(q => [q.symbol, q]));
 
-  // Step 2: Walk strictly 1 -> 300:
-  //   a) First check +1% to +10% percentage range
-  //   b) Next check if stock ALREADY HIT today (skip immediately if already hit)
-  //   c) Queue remaining unhit stocks for Positive News check
+  // Walk strictly in index order within this 300-stock slot:
+  // Step 1: Check +1.0% to +10.0% percentage gain
+  // Step 2: Check if stock ALREADY HIT today (skip immediately if already hit, continue to next stock)
   const orderedCandidates = [];
   const alreadyHitSkipped = [];
 
-  for (let i = 0; i < batch.length; i++) {
-    const item = batch[i];
+  for (let i = 0; i < remainingInSlot.length; i++) {
+    const globalIdx = startCursor + i;
+    const posInSlot = globalIdx - slotStartIdx + 1;
+    const slotLen = slotEndIdx - slotStartIdx;
+    const item = remainingInSlot[i];
     const q = quoteMap.get(item.symbol);
     if (!q) continue;
 
+    // Step 1: +1% to +10% percentage range check
     if (q.pct < MIN_TODAY_GAIN_PCT || q.pct > MAX_TODAY_GAIN_PCT) continue;
 
+    // Step 2: Already hit today check (skip if already hit, move to next stock)
     if (trackerState.set.has(item.symbol)) {
       alreadyHitSkipped.push({
-        posInSlot: `${i + 1}/${batch.length}`,
+        posInSlot: `${posInSlot}/${slotLen}`,
+        globalIndex: globalIdx + 1,
         symbol: item.symbol,
         pct: q.pct
       });
@@ -195,22 +210,33 @@ async function runMinuteBatchScan(env) {
     }
 
     orderedCandidates.push({
-      slotPosition: i + 1,
-      globalIndex: startIdx + i + 1,
+      globalIdx,
+      globalIndex: globalIdx + 1,
+      posInSlot: `${posInSlot}/${slotLen}`,
       symbol: item.symbol,
       name: item.name,
       pct: q.pct
     });
   }
 
-  // Step 3: Check Positive News ONLY (1 subrequest per stock via Google News India RSS)
+  // Step 3: News check (Gate 1) -> Step 4: Gate 2 & Gate 3 check
   const matchedQueue = [];
   const diagnostics = [];
-  let subrequestsUsedEstimate = 7;
+  const quoteChunksUsed = Math.ceil(remainingInSlot.length / 100);
+  let subrequestsUsedEstimate = 4 + quoteChunksUsed;
   let checkedCount = 0;
+  let resumeGlobalIdx = slotEndIdx % entries.length; // Advance to next slot when this 300-stock slot finishes
+  let slotCompleted = true;
 
-  for (const cand of orderedCandidates) {
-    if (subrequestsUsedEstimate > 45) break;
+  for (let c = 0; c < orderedCandidates.length; c++) {
+    const cand = orderedCandidates[c];
+
+    // Stop before hitting Cloudflare's 50-subrequest limit and save exact resume position inside the same slot
+    if (subrequestsUsedEstimate > 44) {
+      resumeGlobalIdx = cand.globalIdx;
+      slotCompleted = false;
+      break;
+    }
 
     const result = await analyzeFull3Gate(cand.symbol, cand.name, sharedNiftyBanner);
     subrequestsUsedEstimate += result.skippedChartBecauseNoNews ? 1 : 3;
@@ -224,32 +250,42 @@ async function runMinuteBatchScan(env) {
       const msg = buildTelegramMessage(result, alertNumberToday);
       matchedQueue.push({
         queueOrder: matchedQueue.length + 1,
-        slotPosition: cand.slotPosition,
+        posInSlot: cand.posInSlot,
+        globalIndex: cand.globalIndex,
         symbol: cand.symbol,
         pct: result.pctToday || cand.pct,
+        all3Passed: result.all3Passed,
+        gate2Pass: result.gate2Pass,
+        gate3Pass: result.gate3Pass,
         alertNum: alertNumberToday,
         msg
       });
       diagnostics.push({
-        posInSlot: `${cand.slotPosition}/${batch.length}`,
+        posInSlot: cand.posInSlot,
+        globalIndex: cand.globalIndex,
         symbol: cand.symbol,
         pct: result.pctToday || cand.pct,
         alertNum: alertNumberToday,
-        status: "QUEUED_AND_SENT",
+        status: result.all3Passed ? "ALL_3_GATES_PASSED" : "NEWS_MATCH_SENT",
+        gate1Pass: true,
+        gate2Pass: result.gate2Pass,
+        gate3Pass: result.gate3Pass,
         newsCount: result.gate1.items.length
       });
     } else {
       diagnostics.push({
-        posInSlot: `${cand.slotPosition}/${batch.length}`,
+        posInSlot: cand.posInSlot,
+        globalIndex: cand.globalIndex,
         symbol: cand.symbol,
         pct: cand.pct,
-        status: "REJECTED",
+        status: "REJECTED_STEP_3_NEWS",
+        newsDebug: result.gate1?.debug,
         reasons: ["No positive Indian NSE news found today/yesterday"]
       });
     }
   }
 
-  // Step 4: Send all queued positive-news matches in sequential order to Telegram
+  // Send queued matches in strict sequential order to Telegram
   let alertsSent = 0;
   for (const qItem of matchedQueue) {
     if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
@@ -263,19 +299,23 @@ async function runMinuteBatchScan(env) {
     }
   }
 
-  // Step 5: Advance to next 300-stock slot every 1 minute
-  trackerState.nextSlot = (currentSlot + 1) % totalSlots;
+  // Save exact next index (either mid-slot resume if subrequest cap hit, or start of next 300-stock slot)
+  trackerState.nextIdx = resumeGlobalIdx;
   await saveTrackerState(env, trackerState);
+
+  const nextSlotNum = Math.floor(resumeGlobalIdx / BATCH_SIZE) + 1;
 
   return {
     dateIst: getTodayIstStr(),
     mode: liveMarket ? "LIVE_NSE_MARKET" : "24X7_OFF_HOURS",
-    filterMode: "POSITIVE_NEWS_ONLY (+1% to +10%, Skip Already Hit Today)",
+    orderFlow: "1. +1% to +10% -> 2. Skip Already Hit -> 3. News Check -> 4. Gate 2 & 3 Check",
     totalNseStocks: entries.length,
     slotExecuted: `${currentSlot + 1}/${totalSlots}`,
-    nextSlotUp: `${trackerState.nextSlot + 1}/${totalSlots}`,
-    stockRange: `${startIdx + 1} to ${startIdx + batch.length}`,
-    scanned: batch.length,
+    slotCompleted,
+    nextSlotUp: `${nextSlotNum}/${totalSlots}`,
+    nextResumeStockNumber: resumeGlobalIdx + 1,
+    stockRangeCheckedThisRun: `${startCursor + 1} to ${slotCompleted ? slotEndIdx : resumeGlobalIdx}`,
+    scannedInBatch: remainingInSlot.length,
     quotesFetched: quotes.length,
     alreadyHitSkippedCount: alreadyHitSkipped.length,
     alreadyHitSkipped,
@@ -354,7 +394,7 @@ export default {
     return Response.json(
       {
         status: "ok",
-        mode: "24/7 Positive News Screener (1->300, +1% to +10%, Skip Already Hit)",
+        mode: "24/7 Sequential Screener (300/slot, +1% to +10%, Skip Already Hit -> News -> Gates)",
         cron: "Every 1 minute (* * * * *)",
         endpoints: ["/api/test-telegram", "/api/analyze-3gate", "/api/scan-news"]
       },
