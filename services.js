@@ -198,6 +198,56 @@ export async function fetchSharedNiftyBanner() {
   return "🟡 Nifty 50: Neutral";
 }
 
+export async function fetchBatchGainMap(symbols) {
+  const gainMap = new Map();
+  if (!Array.isArray(symbols) || symbols.length === 0) {
+    return { gainMap, subrequestsUsed: 0 };
+  }
+
+  let subrequestsUsed = 0;
+  const yHost = ["query1", "finance", "yahoo", "com"].join(".");
+  const chunkSize = 80;
+
+  for (let i = 0; i < symbols.length; i += chunkSize) {
+    const chunk = symbols.slice(i, i + chunkSize);
+    const tickers = chunk.map(s => `${s}.NS`).join(",");
+    const url = `https://${yHost}/v7/finance/quote?symbols=${encodeURIComponent(tickers)}`;
+
+    try {
+      subrequestsUsed++;
+      const res = await fetchWithTimeout(
+        url,
+        {
+          headers: {
+            "User-Agent": HEADERS["User-Agent"],
+            "Accept": "application/json,*/*",
+            "Accept-Language": "en-US,en;q=0.9"
+          }
+        },
+        4500
+      );
+
+      if (res.ok) {
+        const json = await res.json();
+        const results = json?.quoteResponse?.result || [];
+        for (const q of results) {
+          const sym = String(q.symbol || "").replace(/\.NS$/i, "").toUpperCase();
+          const price = Number(q.regularMarketPrice || 0);
+          const prevClose = Number(q.regularMarketPreviousClose || 0);
+          const pct = prevClose > 0
+            ? Number((((price - prevClose) / prevClose) * 100).toFixed(2))
+            : Number((q.regularMarketChangePercent || 0).toFixed(2));
+          if (sym && price > 0) {
+            gainMap.set(sym, { price, prevClose, pctToday: pct });
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  return { gainMap, subrequestsUsed };
+}
+
 export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, companyName) {
   if (NON_INDIAN_EXCHANGE_KEYWORDS.some(badEx => upperHeadline.includes(badEx))) {
     return false;
@@ -292,7 +342,7 @@ export async function fetchMarketNewsCandidatesFirst(entries) {
           },
           4500
         );
-                debug.feedStatuses[src.name] = res.status;
+        debug.feedStatuses[src.name] = res.status;
         if (!res.ok) return;
 
         const xml = await res.text();
@@ -540,309 +590,122 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
   if (!maxChart) {
     return {
       passed: false,
-      all3Passed: false,
-      symbol: sym,
-      companyName,
-      gate1,
-      gate2Pass: false,
-      gate3Pass: false,
-      subrequestsUsed,
-      reject_reasons: ["No historical chart data found on Yahoo Finance for NSE"]
-    };
-  }
-
-  const ts = maxChart.timestamp || new Array();
-  const quoteArr = maxChart.indicators?.quote;
-  const q = Array.isArray(quoteArr) ? quoteArr.at(0) || {} : {};
-  const opens = q.open || new Array();
-  const highs = q.high || new Array();
-  const lows = q.low || new Array();
-  const closes = q.close || new Array();
-  const vols = q.volume || new Array();
-
-  const valid = new Array();
-  for (let i = 0; i < ts.length; i++) {
-    if (highs.at(i) > 0 && lows.at(i) > 0 && closes.at(i) > 0) {
-      valid.push({
-        t: ts.at(i),
-        o: opens.at(i) > 0 ? opens.at(i) : closes.at(i),
-        h: highs.at(i),
-        l: lows.at(i),
-        c: closes.at(i),
-        v: vols.at(i) || 0
-      });
-    }
-  }
-  if (valid.length < 2) {
-    return {
-      passed: false,
-      all3Passed: false,
-      symbol: sym,
-      companyName,
-      gate1,
-      gate2Pass: false,
-      gate3Pass: false,
-      subrequestsUsed,
-      reject_reasons: ["Insufficient historical daily bars (< 2 days)"]
-    };
-  }
-
-  const lastValid = valid.at(valid.length - 1);
-  const firstValid = valid.at(0);
-  const live = extractLatest24x7Price(intraChart, lastValid.c);
-  const currentPrice = live.price;
-  const prevClose = live.prevClose;
-  const pctToday = prevClose > 0
-    ? Number((((currentPrice - prevClose) / prevClose) * 100).toFixed(2))
-    : 0;
-
-  const listPrice = Number(firstValid.o.toFixed(2));
-  const listDate = formatDateDmy(firstValid.t);
-
-    let peakIdx = 0;
-  for (let i = 1; i < valid.length; i++) {
-    if (valid.at(i).h > valid.at(peakIdx).h) peakIdx = i;
-  }
-  let peakHigh = Number(valid.at(peakIdx).h.toFixed(2));
-  let peakDate = formatDateDmy(valid.at(peakIdx).t);
-  if (currentPrice > peakHigh) {
-    peakHigh = Number(currentPrice.toFixed(2));
-    peakDate = formatDateDmy(Math.floor(Date.now() / 1000));
-    peakIdx = valid.length - 1;
-  }
-
-  const riseFromListPct = listPrice > 0 ? Number((((peakHigh - listPrice) / listPrice) * 100).toFixed(1)) : 0;
-
-  let lowIdx = peakIdx;
-  for (let i = peakIdx; i < valid.length; i++) {
-    if (valid.at(i).l < valid.at(lowIdx).l) lowIdx = i;
-  }
-  let postHighLow = Number(valid.at(lowIdx).l.toFixed(2));
-  let lowDate = formatDateDmy(valid.at(lowIdx).t);
-  if (currentPrice < postHighLow) {
-    postHighLow = Number(currentPrice.toFixed(2));
-    lowDate = formatDateDmy(Math.floor(Date.now() / 1000));
-  }
-
-  const dropRs = Number((peakHigh - postHighLow).toFixed(2));
-  const fallPct = peakHigh > 0 ? Number(((dropRs / peakHigh) * 100).toFixed(2)) : 0;
-  const recoveryPct = postHighLow > 0 ? Number((((currentPrice - postHighLow) / postHighLow) * 100).toFixed(1)) : 0;
-
-  const todayGainPass = pctToday >= MIN_TODAY_GAIN_PCT && pctToday <= MAX_TODAY_GAIN_PCT;
-  const gate2Pass = fallPct >= MIN_FALL_PCT && fallPct <= MAX_FALL_PCT;
-  const gate3Pass = recoveryPct >= MIN_RECOVERY_PCT && recoveryPct <= MAX_RECOVERY_PCT;
-  const all3Passed = gate1.passed && gate2Pass && gate3Pass && todayGainPass;
-
-  const rejectReasons = new Array();
-  if (!todayGainPass) {
-    rejectReasons.push(`Gain Range Failed: Today gain is ${pctToday}% (needs +${MIN_TODAY_GAIN_PCT}% to +${MAX_TODAY_GAIN_PCT}%)`);
-  }
-  if (!gate2Pass) {
-    if (fallPct < MIN_FALL_PCT) {
-      rejectReasons.push(`Gate 2 Failed: Fall from Peak is -${fallPct}% (needs -${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%)`);
-    } else {
-      rejectReasons.push(`Gate 2 Failed: Fall from Peak is -${fallPct}% (exceeds -${MAX_FALL_PCT}%)`);
-    }
-  }
-  if (!gate3Pass) {
-    if (recoveryPct < MIN_RECOVERY_PCT) {
-      rejectReasons.push(`Gate 3 Failed: Rebound from Low is +${recoveryPct}% (needs +${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%)`);
-    } else {
-      rejectReasons.push(`Gate 3 Failed: Rebound from Low is +${recoveryPct}% (already rallied >${MAX_RECOVERY_PCT}%)`);
-    }
-  }
-
-  const dayHigh = live.dayHigh;
-  const dayLow = live.dayLow;
-
-  let vwap = currentPrice;
-  let greenVol = 0;
-  let redVol = 0;
-  let buyValCr = 0;
-  let sellValCr = 0;
-  let totVol = 0;
-
-  if (intraChart && intraChart.timestamp?.length) {
-    const iqArr = intraChart.indicators?.quote;
-    const iq = Array.isArray(iqArr) ? iqArr.at(0) || {} : {};
-    const its = intraChart.timestamp;
-    const lastDayStr = new Date((its.at(its.length - 1) + 19800) * 1000).toISOString().slice(0, 10);
-    let typVolSum = 0;
-
-    for (let i = 0; i < its.length; i++) {
-      const dStr = new Date((its.at(i) + 19800) * 1000).toISOString().slice(0, 10);
-      if (dStr !== lastDayStr) continue;
-      const c = iq.close?.at(i);
-      const o = iq.open?.at(i) ?? c;
-      const h = iq.high?.at(i) ?? c;
-      const l = iq.low?.at(i) ?? c;
-      const v = iq.volume?.at(i) || 0;
-      if (!c || c <= 0) continue;
-
-      totVol += v;
-      typVolSum += ((h + l + c) / 3) * v;
-      if (c >= o) {
-        greenVol += v;
-        buyValCr += (c * v) / 1e7;
-      } else {
-        redVol += v;
-        sellValCr += (c * v) / 1e7;
-      }
-    }
-    if (totVol > 0) vwap = Number((typVolSum / totVol).toFixed(2));
-  }
-
-  const combVol = greenVol + redVol;
-  const buyPct = combVol > 0 ? Math.round((greenVol / combVol) * 100) : 50;
-  const sellPct = 100 - buyPct;
-  const turnoverCr = Number((buyValCr + sellValCr).toFixed(2));
-
-  const recent20 = valid.slice(-21, -1);
-  const avg20Vol = recent20.length ? recent20.reduce((a, b) => a + b.v, 0) / recent20.length : 0;
-  const rvol = avg20Vol > 0 ? Number(((totVol || lastValid.v) / avg20Vol).toFixed(2)) : 1.0;
-
-  const allCloses = valid.map(x => x.c);
-  const dma50 = allCloses.length >= 50 ? Number((allCloses.slice(-50).reduce((a, b) => a + b, 0) / 50).toFixed(2)) : currentPrice;
-  const dma200 = allCloses.length >= 200 ? Number((allCloses.slice(-200).reduce((a, b) => a + b, 0) / 200).toFixed(2)) : dma50;
-  const rsi14 = calcWilderRsi(allCloses, 14);
-
-  const hist1y = valid.slice(-252);
-  const high52w = Number(Math.max(...hist1y.map(x => x.h), currentPrice).toFixed(2));
-  const low52w = Number(Math.min(...hist1y.map(x => x.l), currentPrice).toFixed(2));
-  const dist52w = high52w > 0 ? Number((((currentPrice - high52w) / high52w) * 100).toFixed(1)) : 0;
-
-  const niftyBanner = sharedNiftyBanner || (await fetchSharedNiftyBanner());
-
-  return {
-    passed: all3Passed,
-    all3Passed,
-    reject_reasons: rejectReasons,
-    gate1,
-    todayGainPass,
-    gate2Pass,
-    gate3Pass,
-    subrequestsUsed,
-    symbol: sym,
-    exchange: "NSE India",
-    companyName,
-    currentPrice,
-    prevClose,
-    pctToday,
-    peakHigh,
-    peakDate,
-    postHighLow,
-    lowDate,
-    fallPct,
-    dropRs,
-    listPrice,
-    listDate,
-    riseFromListPct,
-    recoveryPct,
-    dayHigh: Number(dayHigh.toFixed(1)),
-    dayLow: Number(dayLow.toFixed(1)),
-    greenVol: Math.round(greenVol),
-    redVol: Math.round(redVol),
-    buyPct,
-    sellPct,
-    buyValCr: Number(buyValCr.toFixed(2)),
-    sellValCr: Number(sellValCr.toFixed(2)),
-    turnoverCr,
-    vwap,
-    rvol,
-    dma50,
-    dma200,
-    rsi14,
-    high52w,
-    low52w,
-    dist52w,
-    niftyBanner
+    alreadyHitSkippedCount: alreadyHitSkipped.length,
+    alreadyHitSkipped,
+    newNewsCandidatesCount: newNewsOnlyCandidates.length,
+    batchGainEvaluatedCount: gainMap.size,
+    gainFilterPassedCount: selectedGainCandidates.length,
+    deepChartCheckedCount: deepCheckedCount,
+    all3GatesPassedCount: all3GatesPassedStocks.length,
+    alertsSent,
+    subrequestsUsed: subrequestsActual,
+    telegramErrors: telegramErrors.length ? telegramErrors : undefined,
+    alertedTodayCount: trackerState.set.size,
+    alertedSymbolsToday: [...trackerState.set],
+    diagnostics
   };
 }
 
-export function buildTelegramMessage(a, alertNum) {
-  const fmt = n => Number(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const liveInd = a.pctToday >= 0 ? "🟢" : "🔴";
-  const pctSign = a.pctToday >= 0 ? "+" : "";
-  const nseHost = ["www", "nseindia", "com"].join(".");
-  const nseLink = `https://${nseHost}/get-quotes/equity?symbol=${encodeURIComponent(a.symbol)}`;
-  const chCount = a.gate1.channels.length || 1;
+export default {
+  async fetch(request, env, ctx) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { headers: CORS_HEADERS });
+    }
 
-  const g1Top = a.gate1?.passed ? "✅ Gate 1 Passed" : "🔴 Gate 1 Failed";
-  const g2Top = a.gate2Pass ? "✅ Gate 2 Passed" : "🔴 Gate 2 Failed";
-  const g3Top = a.gate3Pass ? "✅ Gate 3 Passed" : "🔴 Gate 3 Failed";
-  const statusTag = a.all3Passed
-    ? "All 3 Gates Complete"
-    : a.gate2Pass
-    ? "Gate 1+2 Passed"
-    : "Gate 1 News Alert";
+    const url = new URL(request.url);
 
-  const dealBadgeLines = a.gate1?.hasDealOrPromoter
-    ? [`🏦 <b>BADGE: BULK / BLOCK DEAL &amp; PROMOTER BUYING DETECTED</b>`]
-    : new Array();
+    if (url.pathname === "/api/top-news") {
+      const entries = await getNseEntries();
+      const newsRes = await fetchMarketNewsCandidatesFirst(entries);
+      return Response.json(
+        {
+          status: "ok",
+          istTime: new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) + " IST",
+          feedStatuses: newsRes.debug.feedStatuses,
+          totalRawHeadlines: newsRes.debug.rawItemsTotal,
+          matchedArticlesCount: newsRes.debug.matchedArticlesCount,
+          matchedStocksCount: newsRes.candidates.length,
+          stocksWithNews: newsRes.candidates.map(c => ({
+            symbol: c.symbol,
+            name: c.name,
+            isTopNews: c.isTopNews,
+            hasDealOrPromoter: c.gate1.hasDealOrPromoter,
+            headlines: c.gate1.items
+          }))
+        },
+        { headers: CORS_HEADERS }
+      );
+    }
 
-  const g2LineIcon = a.gate2Pass ? "✅ Gate 2 Pass" : "🔴 Gate 2 Fail";
-  const g3LineIcon = a.gate3Pass ? "✅ Gate 3 Pass" : "🔴 Gate 3 Fail";
+    if (url.pathname === "/api/test-telegram") {
+      const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
+      if (sym) {
+        const entries = await getNseEntries();
+        const found = entries.find(e => e.symbol === sym);
+        const result = await analyzeFull3Gate(sym, found?.name || "");
+        const msg = buildTelegramMessage(result, 1);
+        const tgRes = await tgApi(env, "sendMessage", {
+          chat_id: env.TELEGRAM_CHAT_ID,
+          text: msg.slice(0, 4096),
+          parse_mode: "HTML",
+          disable_web_page_preview: true
+        });
+        return Response.json(
+          {
+            symbol: sym,
+            all3Passed: result.all3Passed,
+            telegram: tgRes
+          },
+          { headers: CORS_HEADERS }
+        );
+      }
 
-  const newsLines = a.gate1.items
-    .map(it => {
-      const safeTitle = it.headline.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-      const link = it.link?.startsWith("http") ? it.link : nseLink;
-      const badgeTag = it.isDealOrPromoter ? "🏦 [DEAL/PROMOTER] " : "";
-      return `    🟢 ${badgeTag}[${it.dayTag} | ${it.channel}] <a href="${link}">${safeTitle}</a> [${it.tsIst}]`;
-    })
-    .join(NL);
+      const testMsg = `✅ <b>NSE 24/7 News-First (New Only) -> +2.5% to +5.0% Gain -> All-3-Gates Screener Connected!</b>`;
+      const tgRes = await tgApi(env, "sendMessage", {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        text: testMsg,
+        parse_mode: "HTML"
+      });
+      return Response.json({ telegram: tgRes }, { headers: CORS_HEADERS });
+    }
 
-  const rejectLine = !a.all3Passed && a.reject_reasons?.length
-    ? [`  🔴 Reason: ${a.reject_reasons.join(" | ")}`]
-    : new Array();
+    if (url.pathname === "/api/analyze-3gate") {
+      const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
+      if (!sym) {
+        return Response.json({ error: "Missing sym parameter" }, { status: 400, headers: CORS_HEADERS });
+      }
+      const entries = await getNseEntries();
+      const found = entries.find(e => e.symbol === sym);
+      const result = await analyzeFull3Gate(sym, found?.name || "");
+      return Response.json(result, { headers: CORS_HEADERS });
+    }
 
-  const diffRs = Number((a.currentPrice - a.dayHigh).toFixed(2));
-  const diffPct = a.dayHigh > 0 ? Number((((a.currentPrice - a.dayHigh) / a.dayHigh) * 100).toFixed(2)) : 0;
-  const dhdInd = Math.abs(diffPct) <= 1.5 ? "🟢" : Math.abs(diffPct) <= 4.0 ? "🟡" : "🔴";
-  const vwapDiff = a.vwap > 0 ? Number((((a.currentPrice - a.vwap) / a.vwap) * 100).toFixed(2)) : 0;
-  const vwapState = a.currentPrice >= a.vwap ? "Above VWAP" : "Below VWAP";
-  const vwapInd = a.currentPrice > a.vwap ? "🟢" : a.currentPrice === a.vwap ? "🟡" : "🔴";
-  const volInd = a.buyPct >= 60 ? "🟢" : a.buyPct >= 45 ? "🟡" : "🔴";
-  const rvolInd = a.rvol >= 1.5 ? "🟢" : a.rvol >= 0.8 ? "🟡" : "🔴";
+    if (url.pathname === "/api/scan-news") {
+      try {
+        const summary = await run24x7NewsFirstThenStockScan(env);
+        return Response.json({ status: "ok", ...summary }, { headers: CORS_HEADERS });
+      } catch (err) {
+        return Response.json(
+          { status: "error", message: String(err), stack: err?.stack || "No stack trace" },
+          { status: 500, headers: CORS_HEADERS }
+        );
+      }
+    }
 
-  let dmaStatus = "Below 50 & 200 DMA";
-  let dmaInd = "🔴";
-  if (a.currentPrice > a.dma50 && a.currentPrice > a.dma200) {
-    dmaStatus = "Above 50 & 200 DMA";
-    dmaInd = "🟢";
-  } else if (a.currentPrice > a.dma200 || a.currentPrice > a.dma50) {
-    dmaStatus = a.currentPrice > a.dma200 ? "Above 200 DMA / Below 50 DMA" : "Above 50 DMA / Below 200 DMA";
-    dmaInd = "🟡";
+    return Response.json(
+      {
+        status: "ok",
+        mode: "24/7 News-First (New Only) -> +2.5% to +5.0% Gain Filter -> Strict All-3-Gates Screener",
+        runs24x7: true,
+        strictAll3GatesOnly: true,
+        cron: "Every 1 minute (* * * * *)",
+        endpoints: ["/api/top-news", "/api/test-telegram", "/api/analyze-3gate", "/api/scan-news"]
+      },
+      { headers: CORS_HEADERS }
+    );
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(run24x7NewsFirstThenStockScan(env));
   }
-
-  const w52Ind = Math.abs(a.dist52w) <= 15 ? "🟢" : Math.abs(a.dist52w) <= 40 ? "🟡" : "🔴";
-
-  return [
-    `📉 Alert #${alertNum} Today (${chCount}/42 News Channels) | ${a.niftyBanner}`,
-    ``,
-    ...dealBadgeLines,
-    `${g1Top} | ${g2Top} | ${g3Top} (${statusTag})`,
-    `🔻 [-${a.fallPct}% Low] | ${liveInd} Live Price: ₹${fmt(a.currentPrice)} (${pctSign}${a.pctToday}% today) [24/7 Live Feed]`,
-    `• <b>${a.symbol}</b> (${pctSign}${a.pctToday}% today) | Live: ₹${fmt(a.currentPrice)}`,
-    `  ${a.gate1.passed ? "✅ Gate 1 Pass" : "🔴 Gate 1 Fail"} (Event / Good News - ${chCount} Channel(s) - Today & Yesterday):`,
-    newsLines || `    🔴 No qualifying Indian NSE news found in last 48h`,
-    `    🔗 <a href="${nseLink}">NSE Live Quote</a>`,
-    `  ${g2LineIcon} (Peak → Post-High Low): ₹${fmt(a.peakHigh)} (${a.peakDate}) → ₹${fmt(a.postHighLow)} (${a.lowDate}) [-${a.fallPct}% | -₹${fmt(a.dropRs)}]`,
-    `  🏛️ Listing → Peak: ₹${fmt(a.listPrice)} (${a.listDate}) → ₹${fmt(a.peakHigh)} (${a.peakDate}) [+${a.riseFromListPct}%]`,
-    `  ${g3LineIcon} (Low → Current): ₹${fmt(a.postHighLow)} → ₹${fmt(a.currentPrice)} (+${a.recoveryPct}% rebound)`,
-    ...rejectLine,
-    `  🟢 Today High: ₹${a.dayHigh} | 🔴 Today Low: ₹${a.dayLow}`,
-    `  🟢 Buy Vol: ${a.greenVol.toLocaleString("en-IN")} (${a.buyPct}%) | Val: ₹${a.buyValCr} Cr`,
-    `  🔴 Sell Vol: ${a.redVol.toLocaleString("en-IN")} (${a.sellPct}%) | Val: ₹${a.sellValCr} Cr`,
-    `  📊 Current Stock State:`,
-    `    ${dhdInd} Day High Dist: ${diffPct}% (₹${diffRs})`,
-    `    ${vwapInd} VWAP State: ${vwapState} (₹${fmt(a.vwap)} | ${vwapDiff >= 0 ? "+" : ""}${vwapDiff}%)`,
-    `    ${volInd} Volume Flow: ${a.buyPct}% Buy / ${a.sellPct}% Sell (Turnover: ₹${a.turnoverCr} Cr)`,
-    `    ${rvolInd} Relative Vol: ${a.rvol}x vs Prior Avg`,
-    `    ${dmaInd} DMA State: ${dmaStatus} (50D: ₹${fmt(a.dma50)} | 200D: ₹${fmt(a.dma200)})`,
-    `    🟡 14D RSI: ${a.rsi14 ?? "N/A"}`,
-    `    ${w52Ind} 52W Range: ₹${a.low52w} – ₹${a.high52w} (${a.dist52w}% from 52W High)`
-  ].join(NL);
-}
-
-
+};
