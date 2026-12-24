@@ -36,120 +36,67 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 4500) {
   }
 }
 
-export async function getNseEntries() {
-  // Verified live GitHub NSE EQUITY_L.csv mirrors (never touches nseindia.com directly)
-  const mirrors = [
-    "https://githubusercontent.com",
-    "https://githubusercontent.com",
+
+
+  export async function getNseEntries() {
+  // Check Cloudflare Edge Cache first (0 subrequests when cached)
+  const cache = caches.default;
+  const cacheKey = new Request("https://nse-entries-cache.internal");
+  const cachedRes = await cache.match(cacheKey);
+  if (cachedRes) {
+    const cachedJson = await cachedRes.json();
+    if (Array.isArray(cachedJson) && cachedJson.length > 50) {
+      return cachedJson;
+    }
+  }
+
+  const sources = [
+    "https://nseindia.com",
     "https://githubusercontent.com",
     "https://githubusercontent.com"
   ];
 
-  const results = await Promise.all(
-    mirrors.map(async csvUrl => {
-      try {
-        const res = await fetchWithTimeout(
-          csvUrl,
-          {
-            headers: {
-              "User-Agent": HEADERS["User-Agent"],
-              "Accept": "text/csv,text/plain,*/*"
-            }
-          },
-          4000
-        );
-        if (!res || !res.ok) return [];
-        const text = await res.text();
-        const lines = text.split(CR).join("").split(NL);
-        const map = new Map();
-        for (let i = 1; i < lines.length; i++) {
-          const cols = lines[i].split(",");
-          const sym = (cols[0] || "").trim().toUpperCase();
-          const rawName = (cols[1] || "").trim();
-          const ser = (cols[2] || "").trim().toUpperCase();
-          if (sym && (!ser || ser === "EQ") && !map.has(sym)) {
-            map.set(sym, { symbol: sym, name: cleanCompanyName(rawName) });
+  for (const csvUrl of sources) {
+    try {
+      const res = await fetchWithTimeout(
+        csvUrl,
+        {
+          headers: {
+            "User-Agent": HEADERS["User-Agent"],
+            "Accept": "text/csv,text/plain,*/*"
           }
+        },
+        4500
+      );
+      if (!res || !res.ok) continue;
+      const text = await res.text();
+      const lines = text.split(CR).join("").split(NL);
+      const map = new Map();
+
+      for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].split(",");
+        const sym = (cols[0] || "").trim().toUpperCase();
+        const rawName = (cols[1] || "").trim();
+        const ser = (cols[2] || "").trim().toUpperCase();
+        if (sym && (!ser || ser === "EQ") && !map.has(sym)) {
+          map.set(sym, { symbol: sym, name: cleanCompanyName(rawName) });
         }
-        return map.size > 50 ? [...map.values()] : [];
-      } catch (e) {
-        return [];
       }
-    })
-  );
 
-  let bestList = [];
-  for (const list of results) {
-    if (list.length > bestList.length) bestList = list;
-  }
-
-  if (bestList.length > 50) {
-    return bestList.sort((a, b) => a.symbol.localeCompare(b.symbol));
+      if (map.size > 50) {
+        const sortedList = [...map.values()].sort((a, b) => a.symbol.localeCompare(b.symbol));
+        await cache.put(
+          cacheKey,
+          new Response(JSON.stringify(sortedList), {
+            headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=21600" }
+          })
+        );
+        return sortedList;
+      }
+    } catch (e) {}
   }
 
   return [...FALLBACK_ENTRIES].sort((a, b) => a.symbol.localeCompare(b.symbol));
-}
-
-async function getYahooAuth(forceRefresh = false) {
-  const now = Date.now();
-  if (!forceRefresh && cachedYahooAuth.crumb && cachedYahooAuth.cookie && now - cachedYahooAuth.ts < 25 * 60 * 1000) {
-    return { ...cachedYahooAuth, subrequestsUsed: 0 };
-  }
-
-  let subrequestsUsed = 0;
-  try {
-    subrequestsUsed++;
-    const fcRes = await fetchWithTimeout(
-      "https://yahoo.com",
-      {
-        headers: {
-          "User-Agent": HEADERS["User-Agent"],
-          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
-        redirect: "manual"
-      },
-      4000
-    );
-
-    let rawCookie = "";
-    if (typeof fcRes.headers.getSetCookie === "function") {
-      const cookies = fcRes.headers.getSetCookie();
-      rawCookie = cookies.map(c => c.split(";")[0]).join("; ");
-    } else {
-      const sc = fcRes.headers.get("set-cookie") || "";
-      rawCookie = sc
-        .split(/,(?=[^;]+=[^;]+)/)
-        .map(c => c.split(";")[0].trim())
-        .filter(Boolean)
-        .join("; ");
-    }
-
-    if (!rawCookie) return { cookie: "", crumb: "", ts: 0, subrequestsUsed };
-
-    subrequestsUsed++;
-    const crumbRes = await fetchWithTimeout(
-      "https://yahoo.com",
-      {
-        headers: {
-          "User-Agent": HEADERS["User-Agent"],
-          "Accept": "*/*",
-          "Cookie": rawCookie
-        }
-      },
-      4000
-    );
-
-    if (!crumbRes.ok) return { cookie: "", crumb: "", ts: 0, subrequestsUsed };
-    const crumb = (await crumbRes.text()).trim();
-    if (!crumb || crumb.includes("<") || crumb.length > 40) {
-      return { cookie: "", crumb: "", ts: 0, subrequestsUsed };
-    }
-
-    cachedYahooAuth = { cookie: rawCookie, crumb, ts: now };
-    return { ...cachedYahooAuth, subrequestsUsed };
-  } catch (e) {
-    return { cookie: "", crumb: "", ts: 0, subrequestsUsed };
-  }
 }
 
 export async function fetchYahooChartSingle(sym, range = "10y", interval = "1d") {
@@ -179,90 +126,69 @@ export async function fetchYahooChartSingle(sym, range = "10y", interval = "1d")
 
 export async function fetchYahooBulk(syms) {
   if (!syms || !syms.length) return { quotes: [], errors: [], subrequestsUsed: 0 };
-  const host = ["query1", "finance", "yahoo", "com"].join(".");
+
+  // Uses /v8/finance/chart (never returns HTTP 401 crumb errors)
+  // Capped at 24 parallel quote subrequests per run so plenty of subrequests remain for Gate 1-3 & Telegram
+  const targetSyms = syms.slice(0, 24);
   const quotes = [];
   const errors = [];
   let subrequestsUsed = 0;
 
-  let auth = await getYahooAuth(false);
-  subrequestsUsed += auth.subrequestsUsed || 0;
-
-  for (let i = 0; i < syms.length; i += 100) {
-    const chunk = syms.slice(i, i + 100);
-    const tickers = chunk.map(s => (s.startsWith("^") ? s : `${s}.NS`)).join(",");
-
-    let res = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const crumbParam = auth.crumb ? `&crumb=${encodeURIComponent(auth.crumb)}` : "";
-      const url = `https://${host}/v7/finance/quote?symbols=${encodeURIComponent(tickers)}${crumbParam}`;
-      const reqHeaders = {
-        "User-Agent": HEADERS["User-Agent"],
-        "Accept": "application/json,*/*"
-      };
-      if (auth.cookie) reqHeaders["Cookie"] = auth.cookie;
-
+  await Promise.all(
+    targetSyms.map(async sym => {
+      const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
+      const url = `https://yahoo.com{encodeURIComponent(ticker)}?interval=1d&range=2d&includePrePost=true`;
       try {
         subrequestsUsed++;
-        res = await fetchWithTimeout(url, { headers: reqHeaders }, 5000);
-        if ((res.status === 401 || res.status === 403) && attempt === 0) {
-          auth = await getYahooAuth(true);
-          subrequestsUsed += auth.subrequestsUsed || 0;
-          continue;
+        const res = await fetchWithTimeout(
+          url,
+          {
+            headers: {
+              "User-Agent": HEADERS["User-Agent"],
+              "Accept": "application/json,*/*"
+            }
+          },
+          4000
+        );
+        if (!res.ok) {
+          errors.push(`${sym}: HTTP ${res.status}`);
+          return;
         }
-        break;
-      } catch (e) {
-        errors.push(String(e));
-      }
-    }
+        const json = await res.json();
+        const meta = json?.chart?.result?.[0]?.meta;
+        if (!meta) return;
 
-    if (!res || !res.ok) {
-      errors.push(`HTTP ${res ? res.status : "NET_ERR"}`);
-      continue;
-    }
-
-    try {
-      const json = await res.json();
-      const results = json?.quoteResponse?.result || [];
-
-      for (const q of results) {
-        const rawSym = String(q.symbol || "").replace(/\.NS$/i, "").toUpperCase();
-        const regPrice = Number(q.regularMarketPrice || 0);
-        const postPrice = Number(q.postMarketPrice || 0);
-        const prePrice = Number(q.preMarketPrice || 0);
-        const price = postPrice > 0 ? postPrice : prePrice > 0 ? prePrice : regPrice;
-
-        const prevClose = Number(q.regularMarketPreviousClose || regPrice || price);
-        if (!rawSym || price <= 0) continue;
+        const price = Number(meta.regularMarketPrice || 0);
+        const prevClose = Number(meta.chartPreviousClose || meta.previousClose || price);
+        if (price <= 0) return;
 
         const diff = Number((price - prevClose).toFixed(2));
-        const pct =
-          prevClose > 0
-            ? Number(((diff / prevClose) * 100).toFixed(2))
-            : Number(Number(q.regularMarketChangePercent || 0).toFixed(2));
-
-        const dayHigh = Math.max(Number(q.regularMarketDayHigh || price), price);
-        const rawLow = Number(q.regularMarketDayLow || price);
+        const pct = prevClose > 0 ? Number(((diff / prevClose) * 100).toFixed(2)) : 0;
+        const dayHigh = Math.max(Number(meta.regularMarketDayHigh || price), price);
+        const rawLow = Number(meta.regularMarketDayLow || price);
         const dayLow = rawLow > 0 ? Math.min(rawLow, price) : price;
 
         quotes.push({
-          symbol: rawSym,
+          symbol: sym,
           price: Number(price.toFixed(2)),
           diff,
           pct,
-          marketState: q.marketState || "CLOSED",
+          marketState: meta.marketState || "CLOSED",
           high: Number(dayHigh.toFixed(2)),
           low: Number(dayLow.toFixed(2)),
           highCurr: Math.max(0, Number((dayHigh - price).toFixed(2))),
           currLow: Math.max(0, Number((price - dayLow).toFixed(2)))
         });
+      } catch (e) {
+        errors.push(`${sym}: ${String(e)}`);
       }
-    } catch (e) {
-      errors.push(String(e));
-    }
-  }
+    })
+  );
 
   return { quotes, errors, subrequestsUsed };
 }
+
+
 
 export function extractLatest24x7Price(chartResult, fallbackClose = 0) {
   if (!chartResult) {
