@@ -137,3 +137,7 @@ export const FALLBACK_ENTRIES = [
 // Scanner execution limits
 export const BATCH_SIZE = 300;
 export const MAX_SUBREQUESTS_PER_RUN = 4;
+
+// Maximum deeper news/chart analyses per Worker invocation.
+// The 300-stock quote batch remains unchanged.
+export const MAX_CANDIDATES_PER_RUN = 8;
