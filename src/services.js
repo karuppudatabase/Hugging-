@@ -10,8 +10,6 @@ import {
   escapeRegExpSafe, hasWordMatch, cleanCompanyName, extractXmlTag
 } from "./utils.js";
 
-let cachedYahooAuth = { cookie: "", crumb: "", ts: 0 };
-
 function decodeXmlEntities(str) {
   return String(str || "")
     .replace(/&amp;/g, "&")
@@ -55,72 +53,6 @@ export async function getNseEntries() {
   return [...FALLBACK_ENTRIES].sort((a, b) => a.symbol.localeCompare(b.symbol));
 }
 
-function extractCookiePairs(res) {
-  const pairs = [];
-  if (typeof res.headers.getSetCookie === "function") {
-    for (const c of res.headers.getSetCookie()) {
-      const pair = c.split(";")[0].trim();
-      if (pair.includes("=")) pairs.push(pair);
-    }
-  } else {
-    const sc = res.headers.get("set-cookie") || "";
-    for (const c of sc.split(/,(?=[^;]+=[^;]+)/)) {
-      const pair = c.split(";")[0].trim();
-      if (pair.includes("=")) pairs.push(pair);
-    }
-  }
-  return pairs;
-}
-
-async function getYahooAuth(forceRefresh = false) {
-  const now = Date.now();
-  if (!forceRefresh && cachedYahooAuth.crumb && cachedYahooAuth.cookie && now - cachedYahooAuth.ts < 20 * 60 * 1000) {
-    return cachedYahooAuth;
-  }
-
-  const cookieUrls = [
-    "https://fc.yahoo.com",
-    "https://finance.yahoo.com/quote/RELIANCE.NS"
-  ];
-
-  for (const seedUrl of cookieUrls) {
-    try {
-      const fcRes = await fetch(seedUrl, {
-        headers: {
-          "User-Agent": HEADERS["User-Agent"],
-          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          "Accept-Language": "en-US,en;q=0.9"
-        },
-        redirect: "manual"
-      });
-
-      const pairs = extractCookiePairs(fcRes);
-      if (!pairs.length) continue;
-      const rawCookie = pairs.join("; ");
-
-      for (const qHost of ["query2.finance.yahoo.com", "query1.finance.yahoo.com"]) {
-        const crumbRes = await fetch(`https://${qHost}/v1/test/getcrumb`, {
-          headers: {
-            "User-Agent": HEADERS["User-Agent"],
-            "Accept": "*/*",
-            "Cookie": rawCookie,
-            "Referer": "https://finance.yahoo.com/"
-          }
-        });
-        if (!crumbRes.ok) continue;
-        const crumb = (await crumbRes.text()).trim();
-        if (crumb && !crumb.includes("<") && !crumb.includes("{") && crumb.length < 40) {
-          cachedYahooAuth = { cookie: rawCookie, crumb, ts: now };
-          return cachedYahooAuth;
-        }
-      }
-    } catch (e) {}
-  }
-
-  cachedYahooAuth = { cookie: "", crumb: "", ts: 0 };
-  return cachedYahooAuth;
-}
-
 export async function fetchYahooChartSingle(sym, range = "10y", interval = "1d") {
   const hosts = ["query2.finance.yahoo.com", "query1.finance.yahoo.com"];
   const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
@@ -146,153 +78,58 @@ export async function fetchYahooChartSingle(sym, range = "10y", interval = "1d")
   return null;
 }
 
-async function fetchYahooSparkChunk(syms) {
+export async function fetchYahooBulk(syms) {
+  if (!syms || !syms.length) return { quotes: [], errors: [], subrequestsUsed: 0 };
   const quotes = [];
   const errors = [];
-  const hosts = ["query2.finance.yahoo.com", "query1.finance.yahoo.com"];
+  let subrequestsUsed = 0;
 
-  // Yahoo /v8/finance/spark supports up to ~20-50 symbols per call WITHOUT needing a cookie or crumb!
+  // Cookie-free /v8/finance/spark (50 symbols per call = max 6 subrequests for 300 stocks)
   for (let i = 0; i < syms.length; i += 50) {
     const chunk = syms.slice(i, i + 50);
     const tickers = chunk.map(s => (s.startsWith("^") ? s : `${s}.NS`)).join(",");
-    let fetched = false;
-
-    for (const host of hosts) {
-      try {
-        const url = `https://${host}/v8/finance/spark?symbols=${encodeURIComponent(tickers)}&range=2d&interval=1d`;
-        const res = await fetch(url, {
-          headers: {
-            "User-Agent": HEADERS["User-Agent"],
-            "Accept": "application/json,*/*"
-          }
-        });
-        if (!res.ok) continue;
-        const json = await res.json();
-
-        for (const sym of chunk) {
-          const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
-          const item = json?.[ticker];
-          if (!item) continue;
-          const closes = (item.close || []).filter(v => typeof v === "number" && v > 0);
-          const price = closes.length ? closes[closes.length - 1] : 0;
-          const prevClose = Number(item.chartPreviousClose || (closes.length >= 2 ? closes[closes.length - 2] : price));
-          if (price <= 0) continue;
-
-          const diff = Number((price - prevClose).toFixed(2));
-          const pct = prevClose > 0 ? Number(((diff / prevClose) * 100).toFixed(2)) : 0;
-
-          quotes.push({
-            symbol: sym.toUpperCase(),
-            price: Number(price.toFixed(2)),
-            diff,
-            pct,
-            marketState: "LIVE",
-            high: Number(price.toFixed(2)),
-            low: Number(price.toFixed(2)),
-            highCurr: 0,
-            currLow: 0
-          });
-        }
-        fetched = true;
-        break;
-      } catch (e) {}
-    }
-
-    if (!fetched) {
-      errors.push("SPARK_FAILED");
-    }
-  }
-
-  return { quotes, errors };
-}
-
-export async function fetchYahooBulk(syms) {
-  if (!syms || !syms.length) return { quotes: [], errors: [] };
-  const hosts = ["query2.finance.yahoo.com", "query1.finance.yahoo.com"];
-  const quotes = [];
-  const errors = [];
-
-  let auth = await getYahooAuth(false);
-
-  // If cookie/crumb auth failed upfront, use cookie-free /v8/finance/spark fallback immediately
-  if (!auth.crumb || !auth.cookie) {
-    return await fetchYahooSparkChunk(syms);
-  }
-
-  for (let i = 0; i < syms.length; i += 100) {
-    const chunk = syms.slice(i, i + 100);
-    const tickers = chunk.map(s => (s.startsWith("^") ? s : `${s}.NS`)).join(",");
-
-    let res = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const host = hosts[attempt % hosts.length];
-      const crumbParam = auth.crumb ? `&crumb=${encodeURIComponent(auth.crumb)}` : "";
-      const url = `https://${host}/v7/finance/quote?symbols=${encodeURIComponent(tickers)}${crumbParam}`;
-      const reqHeaders = {
-        "User-Agent": HEADERS["User-Agent"],
-        "Accept": "application/json,*/*",
-        "Referer": "https://finance.yahoo.com/"
-      };
-      if (auth.cookie) reqHeaders["Cookie"] = auth.cookie;
-
-      try {
-        res = await fetch(url, { headers: reqHeaders });
-        if (res.status === 401 || res.status === 403) {
-          auth = await getYahooAuth(true);
-          if (!auth.crumb) break;
-          continue;
-        }
-        break;
-      } catch (e) {
-        errors.push(String(e));
-      }
-    }
-
-    if (!res || !res.ok) {
-      // Fallback to cookie-free /v8/finance/spark for this chunk if v7 returns 401/403
-      const sparkFallback = await fetchYahooSparkChunk(chunk);
-      if (sparkFallback.quotes.length > 0) {
-        quotes.push(...sparkFallback.quotes);
-      } else {
-        errors.push(`HTTP ${res ? res.status : "NET_ERR"}`);
-      }
-      continue;
-    }
+    const url = `https://query1.finance.yahoo.com/v8/finance/spark?symbols=${encodeURIComponent(tickers)}&range=2d&interval=1d`;
 
     try {
+      subrequestsUsed++;
+      const res = await fetch(url, {
+        headers: {
+          "User-Agent": HEADERS["User-Agent"],
+          "Accept": "application/json,*/*"
+        }
+      });
+
+      if (!res.ok) {
+        errors.push(`HTTP ${res.status}`);
+        continue;
+      }
+
       const json = await res.json();
-      const results = json?.quoteResponse?.result || [];
+      for (const sym of chunk) {
+        const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
+        const item = json?.[ticker];
+        if (!item) continue;
 
-      for (const q of results) {
-        const rawSym = String(q.symbol || "").replace(/\.NS$/i, "").toUpperCase();
-        const regPrice = Number(q.regularMarketPrice || 0);
-        const postPrice = Number(q.postMarketPrice || 0);
-        const prePrice = Number(q.preMarketPrice || 0);
-        const price = postPrice > 0 ? postPrice : prePrice > 0 ? prePrice : regPrice;
-
-        const prevClose = Number(q.regularMarketPreviousClose || regPrice || price);
-        if (!rawSym || price <= 0) continue;
+        const closes = (item.close || []).filter(v => typeof v === "number" && v > 0);
+        const price = closes.length ? closes[closes.length - 1] : 0;
+        const prevClose = Number(
+          item.chartPreviousClose || (closes.length >= 2 ? closes[closes.length - 2] : price)
+        );
+        if (price <= 0) continue;
 
         const diff = Number((price - prevClose).toFixed(2));
-        const pct =
-          prevClose > 0
-            ? Number(((diff / prevClose) * 100).toFixed(2))
-            : Number(Number(q.regularMarketChangePercent || 0).toFixed(2));
-
-        const dayHigh = Math.max(Number(q.regularMarketDayHigh || price), price);
-        const rawLow = Number(q.regularMarketDayLow || price);
-        const dayLow = rawLow > 0 ? Math.min(rawLow, price) : price;
+        const pct = prevClose > 0 ? Number(((diff / prevClose) * 100).toFixed(2)) : 0;
 
         quotes.push({
-          symbol: rawSym,
+          symbol: sym.toUpperCase(),
           price: Number(price.toFixed(2)),
           diff,
           pct,
-          marketState: q.marketState || "CLOSED",
-          high: Number(dayHigh.toFixed(2)),
-          low: Number(dayLow.toFixed(2)),
-          highCurr: Math.max(0, Number((dayHigh - price).toFixed(2))),
-          currLow: Math.max(0, Number((price - dayLow).toFixed(2)))
+          marketState: "LIVE",
+          high: Number(price.toFixed(2)),
+          low: Number(price.toFixed(2)),
+          highCurr: 0,
+          currLow: 0
         });
       }
     } catch (e) {
@@ -300,7 +137,7 @@ export async function fetchYahooBulk(syms) {
     }
   }
 
-  return { quotes, errors };
+  return { quotes, errors, subrequestsUsed };
 }
 
 export function extractLatest24x7Price(chartResult, fallbackClose = 0) {
@@ -514,18 +351,22 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
       gate2Pass: false,
       gate3Pass: false,
       skippedChartBecauseNoNews: true,
+      subrequestsUsed: 1,
       reject_reasons: ["Gate 1 Failed: No Indian NSE positive news found today/yesterday"]
     };
   }
 
+  let subrequestsUsed = 1;
   const [chart10y, intraChart] = await Promise.all([
     fetchYahooChartSingle(sym, "10y", "1d"),
     fetchYahooChartSingle(sym, "2d", "1m")
   ]);
+  subrequestsUsed += 4;
 
   let maxChart = chart10y;
   if (!maxChart) {
     maxChart = await fetchYahooChartSingle(sym, "2y", "1d");
+    subrequestsUsed += 2;
   }
 
   if (!maxChart) {
@@ -537,6 +378,7 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
       gate1,
       gate2Pass: false,
       gate3Pass: false,
+      subrequestsUsed,
       reject_reasons: ["No historical chart data found on Yahoo Finance for NSE"]
     };
   }
@@ -571,6 +413,7 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
       gate1,
       gate2Pass: false,
       gate3Pass: false,
+      subrequestsUsed,
       reject_reasons: ["Insufficient historical daily bars (< 2 days)"]
     };
   }
@@ -706,6 +549,7 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
     todayGainPass,
     gate2Pass,
     gate3Pass,
+    subrequestsUsed,
     symbol: sym,
     exchange: "NSE India",
     companyName,

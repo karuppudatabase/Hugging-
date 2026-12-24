@@ -16,37 +16,22 @@ function getTodayIstStr() {
 
 function getNseSessionInfo() {
   const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
-  const day = istNow.getUTCDay(); // 0 = Sun, 6 = Sat
+  const day = istNow.getUTCDay();
   const mins = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
 
   if (day === 0 || day === 6) {
-    return {
-      isLive: false,
-      session: "WEEKEND_OFF_HOURS (24/7 Active)"
-    };
+    return { isLive: false, session: "WEEKEND_OFF_HOURS (24/7 Active)" };
   }
   if (mins >= 9 * 60 && mins < 9 * 60 + 15) {
-    return {
-      isLive: true,
-      session: "LIVE_PRE_OPEN (09:00-09:15 IST)"
-    };
+    return { isLive: true, session: "LIVE_PRE_OPEN (09:00-09:15 IST)" };
   }
   if (mins >= 9 * 60 + 15 && mins <= 15 * 60 + 30) {
-    return {
-      isLive: true,
-      session: "LIVE_NORMAL_MARKET (09:15-15:30 IST)"
-    };
+    return { isLive: true, session: "LIVE_NORMAL_MARKET (09:15-15:30 IST)" };
   }
   if (mins > 15 * 60 + 30 && mins <= 16 * 60) {
-    return {
-      isLive: true,
-      session: "LIVE_POST_CLOSE (15:30-16:00 IST)"
-    };
+    return { isLive: true, session: "LIVE_POST_CLOSE (15:30-16:00 IST)" };
   }
-  return {
-    isLive: false,
-    session: "AFTER_HOURS (24/7 Active)"
-  };
+  return { isLive: false, session: "AFTER_HOURS (24/7 Active)" };
 }
 
 async function tgApi(env, method, payload = null) {
@@ -132,7 +117,6 @@ async function getTrackerState(env, totalStocks) {
       };
     }
 
-    // Automatically unpin and delete yesterday's tracker message at midnight IST
     if (pinnedText.startsWith("ALERTED_") && !pinnedText.startsWith(todayTag) && pinned?.message_id) {
       subrequestsUsed++;
       await tgApi(env, "unpinChatMessage", {
@@ -199,7 +183,6 @@ async function saveTrackerState(env, state) {
 async function runMinuteBatchScan(env) {
   let subrequestsActual = 0;
 
-  // 1 subrequest: NSE EQUITY_L.csv
   subrequestsActual += 1;
   const entries = await getNseEntries();
   if (!entries.length) return { scanned: 0, alertsSent: 0 };
@@ -216,22 +199,18 @@ async function runMinuteBatchScan(env) {
   const slotStartIdx = currentSlot * BATCH_SIZE;
   const slotEndIdx = Math.min(slotStartIdx + BATCH_SIZE, entries.length);
 
-  // Slice from exact resume position up to the end of the current 300-stock slot
   const remainingInSlot = entries.slice(startCursor, slotEndIdx);
 
-  // Estimate Yahoo auth (2) + bulk quote chunks + shared Nifty banner (1)
-  const quoteChunksUsed = Math.ceil(remainingInSlot.length / 100);
-  subrequestsActual += 2 + quoteChunksUsed + 1;
-
-  const [{ quotes, errors }, sharedNiftyBanner] = await Promise.all([
+  const [bulkRes, sharedNiftyBanner] = await Promise.all([
     fetchYahooBulk(remainingInSlot.map(e => e.symbol)),
     fetchSharedNiftyBanner()
   ]);
+  const { quotes, errors, subrequestsUsed: bulkSubreqs } = bulkRes;
+  // Count actual spark chunks (6) + worst-case Nifty banner host rotation (2)
+  subrequestsActual += (bulkSubreqs || 6) + 2;
+
   const quoteMap = new Map(quotes.map(q => [q.symbol, q]));
 
-  // Walk strictly in index order within this 300-stock slot:
-  // Step 1: Check +1.0% to +10.0% percentage gain
-  // Step 2: Check if stock ALREADY HIT today (skip immediately if already hit, continue to next stock)
   const orderedCandidates = [];
   const alreadyHitSkipped = [];
 
@@ -243,10 +222,8 @@ async function runMinuteBatchScan(env) {
     const q = quoteMap.get(item.symbol);
     if (!q) continue;
 
-    // Step 1: +1% to +10% percentage range check
     if (q.pct < MIN_TODAY_GAIN_PCT || q.pct > MAX_TODAY_GAIN_PCT) continue;
 
-    // Step 2: Already hit today check (skip if already hit, move to next stock)
     if (trackerState.set.has(item.symbol)) {
       alreadyHitSkipped.push({
         posInSlot: `${posInSlot}/${slotLen}`,
@@ -267,9 +244,8 @@ async function runMinuteBatchScan(env) {
     });
   }
 
-  // Step 3: News check (Gate 1) -> Step 4: Gate 2 & Gate 3 check
-  // Hard budget cap: 46 total subrequests (leaves 4 subrequests safety buffer below Cloudflare's 50 limit)
-  const MAX_TOTAL_SUBREQUESTS = 46;
+  // Worst-case cost if news passes: 1 news + 6 chart host attempts + 1 TG sendMessage = 8 subrequests
+  const MAX_TOTAL_SUBREQUESTS = 44;
   const matchedQueue = [];
   const diagnostics = [];
   let checkedCount = 0;
@@ -279,17 +255,15 @@ async function runMinuteBatchScan(env) {
   for (let c = 0; c < orderedCandidates.length; c++) {
     const cand = orderedCandidates[c];
 
-    // Worst-case cost for next stock: 1 (news) + 3 (10y, 2d, 1m charts) + 1 (Telegram sendMessage) + 2 (saveTrackerState) = 7
     const reservedForSendingAndSave = matchedQueue.length + 2;
-    if (subrequestsActual + 4 + reservedForSendingAndSave > MAX_TOTAL_SUBREQUESTS) {
+    if (subrequestsActual + 8 + reservedForSendingAndSave > MAX_TOTAL_SUBREQUESTS) {
       resumeGlobalIdx = cand.globalIdx;
       slotCompleted = false;
       break;
     }
 
     const result = await analyzeFull3Gate(cand.symbol, cand.name, sharedNiftyBanner);
-    // Count worst-case 4 subrequests when news passes (1 news + up to 3 chart calls), 1 when news fails
-    subrequestsActual += result.skippedChartBecauseNoNews ? 1 : 4;
+    subrequestsActual += result.subrequestsUsed || (result.skippedChartBecauseNoNews ? 1 : 7);
     checkedCount++;
 
     const hasPositiveNews = Boolean(result.gate1?.passed);
@@ -335,7 +309,6 @@ async function runMinuteBatchScan(env) {
     }
   }
 
-  // Send queued matches in strict sequential order to Telegram (respecting subrequest cap)
   let alertsSent = 0;
   const telegramErrors = [];
   for (const qItem of matchedQueue) {
@@ -343,9 +316,8 @@ async function runMinuteBatchScan(env) {
       telegramErrors.push("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID");
       break;
     }
-    if (subrequestsActual + 2 >= 49) {
+    if (subrequestsActual + 2 >= 48) {
       telegramErrors.push(`Deferred ${qItem.symbol} to protect subrequest limit`);
-      // Remove from alerted set so it will be re-checked and sent on next run
       trackerState.set.delete(qItem.symbol);
       if (slotCompleted || qItem.globalIndex - 1 < resumeGlobalIdx) {
         resumeGlobalIdx = qItem.globalIndex - 1;
@@ -367,9 +339,8 @@ async function runMinuteBatchScan(env) {
     }
   }
 
-  // Save exact next index (either mid-slot resume if subrequest cap hit, or start of next 300-stock slot)
   trackerState.nextIdx = resumeGlobalIdx;
-  if (subrequestsActual < 49) {
+  if (subrequestsActual < 48) {
     subrequestsActual += await saveTrackerState(env, trackerState);
   }
 
