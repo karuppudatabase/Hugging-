@@ -339,10 +339,22 @@ export default {
       return Response.json(result, { headers: CORS_HEADERS });
     }
 
-    if (url.pathname === "/api/scan-news") {
-      const summary = await runMinuteBatchScan(env);
-      return Response.json({ status: "ok", ...summary }, { headers: CORS_HEADERS });
-    }
+        if (url.pathname === "/api/scan-news") {
+      try {
+        const summary = await runMinuteBatchScan(env);
+        return Response.json({ status: "ok", ...summary }, { headers: CORS_HEADERS });
+      } catch (err) {
+        return Response.json(
+          {
+            status: "error",
+            message: String(err),
+            stack: err?.stack || "No stack trace"
+          },
+          { status: 500, headers: CORS_HEADERS }
+        );
+      }
+        }
+    
 
     return Response.json(
       {
