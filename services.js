@@ -135,12 +135,12 @@ export function extractLatest24x7Price(chartResult, fallbackClose = 0) {
   }
 
   const meta = chartResult.meta || {};
-  const ts = chartResult.timestamp || new Array();
+  const ts = chartResult.timestamp || [];
   const quoteList = chartResult.indicators?.quote;
   const quote = Array.isArray(quoteList) ? quoteList.at(0) || {} : {};
-  const closes = quote.close || new Array();
-  const highs = quote.high || new Array();
-  const lows = quote.low || new Array();
+  const closes = quote.close || [];
+  const highs = quote.high || [];
+  const lows = quote.low || [];
 
   let lastCandlePrice = 0;
   let lastCandleTs = 0;
@@ -198,7 +198,7 @@ export async function fetchSharedNiftyBanner() {
   return "🟡 Nifty 50: Neutral";
 }
 
-export async function fetchBatchGainMap(symbols, maxChecks = 28) {
+export async function fetchBatchGainMap(symbols, maxChecks = 27) {
   const gainMap = new Map();
   if (!Array.isArray(symbols) || symbols.length === 0 || maxChecks <= 0) {
     return { gainMap, subrequestsUsed: 0 };
@@ -206,7 +206,12 @@ export async function fetchBatchGainMap(symbols, maxChecks = 28) {
 
   let subrequestsUsed = 0;
   const yHost = ["query1", "finance", "yahoo", "com"].join(".");
-  const targets = symbols.slice(0, maxChecks);
+
+  const total = symbols.length;
+  const count = Math.min(maxChecks, total);
+  const start = total > count ? (new Date().getMinutes() * count) % total : 0;
+  const rotated = [...symbols.slice(start), ...symbols.slice(0, start)];
+  const targets = rotated.slice(0, count);
 
   await Promise.all(
     targets.map(async sym => {
@@ -250,16 +255,15 @@ export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, compan
     return false;
   }
 
+  // Exact ticker match OR at least 2-word company name match (prevents "Motilal Oswal" matching OSWALAGRO)
   let entityMatched = hasWordMatch(upperHeadline, sym);
   if (!entityMatched && companyName && companyName.length >= 4) {
     const words = companyName.split(" ").filter(w => w.length >= 3);
     const shortName2 = words.slice(0, 2).join(" ");
-    const shortName1 = words.at(0) || "";
-    if (shortName2.length >= 4) {
+    if (words.length >= 2 && shortName2.length >= 5) {
       entityMatched = hasWordMatch(upperHeadline, shortName2);
-    }
-    if (!entityMatched && shortName1.length >= 5) {
-      entityMatched = hasWordMatch(upperHeadline, shortName1);
+    } else if (words.length === 1 && words[0].length >= 6) {
+      entityMatched = hasWordMatch(upperHeadline, words[0]);
     }
   }
   if (!entityMatched) return false;
@@ -315,7 +319,7 @@ export async function fetchMarketNewsCandidatesFirst(entries) {
     }
   ];
 
-  const debug = { feedStatuses: {}, rawItemsTotal: 0, matchedArticlesCount: 0 };
+  const debug = { feedStatuses: {}, rawItemsTotal: 0, matchedArticlesCount: 0, badNewsSkippedCount: 0 };
   let subrequestsUsed = 0;
   const rawArticles = [];
   const seenHeadlines = new Set();
@@ -370,12 +374,16 @@ export async function fetchMarketNewsCandidatesFirst(entries) {
           seenHeadlines.add(upper);
 
           if (NON_INDIAN_EXCHANGE_KEYWORDS.some(badEx => upper.includes(badEx))) continue;
-          if (BAD_NEWS_KEYWORDS.some(b => hasWordMatch(upper, b))) continue;
+          if (BAD_NEWS_KEYWORDS.some(b => hasWordMatch(upper, b))) {
+            debug.badNewsSkippedCount++;
+            continue;
+          }
           if (!GOOD_NEWS_KEYWORDS.some(g => hasWordMatch(upper, g))) continue;
 
           const pubIstDay = new Date(pubDate.getTime() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
           rawArticles.push({
             upper,
+            sentiment: "GOOD NEWS",
             dayTag: pubIstDay === todayStr ? "TODAY" : "YESTERDAY",
             channel: src.isTopNews ? `TOP NEWS • ${channel}` : channel,
             isTopNews: src.isTopNews,
@@ -409,6 +417,7 @@ export async function fetchMarketNewsCandidatesFirst(entries) {
           isTopNews: art.isTopNews,
           gate1: {
             passed: true,
+            sentiment: "GOOD NEWS",
             hasDealOrPromoter: false,
             dealHeadlines: [],
             items: [],
@@ -540,6 +549,7 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
 
   return {
     passed: matched.length > 0,
+    sentiment: matched.length > 0 ? "GOOD NEWS" : "NO POSITIVE NEWS",
     hasDealOrPromoter: dealMatches.length > 0,
     dealHeadlines: dealMatches,
     items: matched,
@@ -575,6 +585,7 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
 
   let maxChart = chart10y;
   if (!maxChart) {
+  if (!maxChart) {
     maxChart = await fetchYahooChartSingle(sym, "2y", "1d");
     subrequestsUsed += 1;
   }
@@ -597,7 +608,6 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
   const quote = maxChart.indicators?.quote?.[0] || {};
   const closes = quote.close || [];
   const highs = quote.high || [];
-
   const lows = quote.low || [];
   const volumes = quote.volume || [];
 
@@ -636,27 +646,28 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
   const prevClose = live.prevClose > 0 ? live.prevClose : prevBar.close;
   const pctToday = prevClose > 0 ? Number((((price - prevClose) / prevClose) * 100).toFixed(2)) : 0;
 
+  const listingPrice = Number(validBars[0].close.toFixed(2));
+  const listingDate = formatDateDmy(validBars[0].ts);
+
   let athIdx = 0;
   for (let i = 1; i < validBars.length; i++) {
-    if (validBars[i].high > validBars[athIdx].high) {
-      athIdx = i;
-    }
+    if (validBars[i].high > validBars[athIdx].high) athIdx = i;
   }
   const athPrice = Number(validBars[athIdx].high.toFixed(2));
   const athDate = formatDateDmy(validBars[athIdx].ts);
+  const listingToPeakPct = listingPrice > 0 ? Number((((athPrice - listingPrice) / listingPrice) * 100).toFixed(1)) : 0;
 
   let lowIdx = athIdx;
   for (let i = athIdx; i < validBars.length; i++) {
-    if (validBars[i].low < validBars[lowIdx].low) {
-      lowIdx = i;
-    }
+    if (validBars[i].low < validBars[lowIdx].low) lowIdx = i;
   }
   const lowPrice = Number(Math.min(validBars[lowIdx].low, price).toFixed(2));
   const lowDate = formatDateDmy(validBars[lowIdx].ts);
 
-  const fallFromPeakPct = athPrice > 0 ? Number((((lowPrice - athPrice) / athPrice) * 100).toFixed(2)) : 0;
+  const fallFromPeakDiff = Number((lowPrice - athPrice).toFixed(2));
+  const fallFromPeakPct = athPrice > 0 ? Number((((lowPrice - athPrice) / athPrice) * 100).toFixed(1)) : 0;
   const absFallPct = Math.abs(fallFromPeakPct);
-  const recoveryPct = lowPrice > 0 ? Number((((price - lowPrice) / lowPrice) * 100).toFixed(2)) : 0;
+  const recoveryPct = lowPrice > 0 ? Number((((price - lowPrice) / lowPrice) * 100).toFixed(1)) : 0;
 
   const gainPass = pctToday >= MIN_TODAY_GAIN_PCT && pctToday <= MAX_TODAY_GAIN_PCT;
   const gate2Pass = absFallPct >= MIN_FALL_PCT && absFallPct <= MAX_FALL_PCT;
@@ -665,22 +676,82 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
 
   const reject_reasons = [];
   if (!gainPass) {
-    reject_reasons.push(
-      `Gain Range Failed: Today gain is ${pctToday}% (needs +${MIN_TODAY_GAIN_PCT}% to +${MAX_TODAY_GAIN_PCT}%)`
-    );
+    reject_reasons.push(`Gain Range Failed: Today gain is ${pctToday}% (needs +${MIN_TODAY_GAIN_PCT}% to +${MAX_TODAY_GAIN_PCT}%)`);
   }
   if (!gate2Pass) {
-    reject_reasons.push(
-      `Gate 2 Failed: Fall from Peak is ${fallFromPeakPct}% (needs -${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%)`
-    );
+    reject_reasons.push(`Gate 2 Failed: Fall from Peak is ${fallFromPeakPct}% (needs -${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%)`);
   }
   if (!gate3Pass) {
-    reject_reasons.push(
-      `Gate 3 Failed: Rebound from Low is +${recoveryPct}% (needs +${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%)`
-    );
+    reject_reasons.push(`Gate 3 Failed: Rebound from Low is +${recoveryPct}% (needs +${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%)`);
   }
 
+  let buyVol = 0;
+  let sellVol = 0;
+  let pvSum = 0;
+  let totalIntraVol = 0;
+
+  if (intraChart?.timestamp?.length) {
+    const iTs = intraChart.timestamp;
+    const iQuote = intraChart.indicators?.quote?.[0] || {};
+    const iOpens = iQuote.open || [];
+    const iCloses = iQuote.close || [];
+    const iHighs = iQuote.high || [];
+    const iLows = iQuote.low || [];
+    const iVols = iQuote.volume || [];
+    const latestDay = new Date((iTs[iTs.length - 1] + 19800) * 1000).toISOString().slice(0, 10);
+
+    for (let i = 0; i < iTs.length; i++) {
+      const barDay = new Date((iTs[i] + 19800) * 1000).toISOString().slice(0, 10);
+      if (barDay !== latestDay) continue;
+      const c = Number(iCloses[i] || 0);
+      const o = Number(iOpens[i] || c);
+      const h = Number(iHighs[i] || c);
+      const l = Number(iLows[i] || c);
+      const v = Number(iVols[i] || 0);
+      if (c > 0 && v > 0) {
+        const typical = (h + l + c) / 3;
+        pvSum += typical * v;
+        totalIntraVol += v;
+        if (c >= o) buyVol += v;
+        else sellVol += v;
+      }
+    }
+  }
+
+  const effectiveTotalVol = totalIntraVol > 0 ? totalIntraVol : (lastBar.volume || 0);
+  if (totalIntraVol === 0 && effectiveTotalVol > 0) {
+    if (price >= prevClose) buyVol = effectiveTotalVol;
+    else sellVol = effectiveTotalVol;
+  }
+
+  const buyPct = effectiveTotalVol > 0 ? Math.round((buyVol / effectiveTotalVol) * 100) : 50;
+  const sellPct = effectiveTotalVol > 0 ? 100 - buyPct : 50;
+  const buyValCr = Number(((buyVol * price) / 1e7).toFixed(2));
+  const sellValCr = Number(((sellVol * price) / 1e7).toFixed(2));
+  const turnoverCr = Number(((effectiveTotalVol * price) / 1e7).toFixed(2));
+  const vwap = totalIntraVol > 0 ? Number((pvSum / totalIntraVol).toFixed(2)) : price;
+  const vwapDiffPct = vwap > 0 ? Number((((price - vwap) / vwap) * 100).toFixed(2)) : 0;
+
+  const dayHighDiff = Number((price - live.dayHigh).toFixed(2));
+  const dayHighDistPct = live.dayHigh > 0 ? Number((((price - live.dayHigh) / live.dayHigh) * 100).toFixed(2)) : 0;
+
+  const prior20Vols = validBars.slice(-21, -1).map(b => b.volume).filter(v => v > 0);
+  const avg20Vol = prior20Vols.length ? prior20Vols.reduce((a, b) => a + b, 0) / prior20Vols.length : 0;
+  const relVol = avg20Vol > 0 ? Number((effectiveTotalVol / avg20Vol).toFixed(2)) : 1.0;
+
   const closeSeries = validBars.map(b => b.close);
+  const sma50 = closeSeries.length >= 50
+    ? Number((closeSeries.slice(-50).reduce((a, b) => a + b, 0) / 50).toFixed(2))
+    : null;
+  const sma200 = closeSeries.length >= 200
+    ? Number((closeSeries.slice(-200).reduce((a, b) => a + b, 0) / 200).toFixed(2))
+    : null;
+
+  const bars52w = validBars.slice(-252);
+  const high52w = Number(Math.max(...bars52w.map(b => b.high), live.dayHigh).toFixed(2));
+  const low52w = Number(Math.min(...bars52w.map(b => b.low), live.dayLow).toFixed(2));
+  const from52wHighPct = high52w > 0 ? Number((((price - high52w) / high52w) * 100).toFixed(1)) : 0;
+
   const rsi14 = calcWilderRsi(closeSeries, 14);
   const niftyBanner = sharedNiftyBanner || "🟡 Nifty 50: Neutral";
 
@@ -694,12 +765,33 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
     pctToday,
     dayHigh: live.dayHigh,
     dayLow: live.dayLow,
+    dayHighDiff,
+    dayHighDistPct,
+    listingPrice,
+    listingDate,
+    listingToPeakPct,
     athPrice,
     athDate,
     lowPrice,
     lowDate,
+    fallFromPeakDiff,
     fallFromPeakPct,
     recoveryPct,
+    buyVol,
+    sellVol,
+    buyPct,
+    sellPct,
+    buyValCr,
+    sellValCr,
+    turnoverCr,
+    vwap,
+    vwapDiffPct,
+    relVol,
+    sma50,
+    sma200,
+    high52w,
+    low52w,
+    from52wHighPct,
     rsi14,
     niftyBanner,
     gate1,
@@ -712,30 +804,62 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
 }
 
 export function buildTelegramMessage(res, alertNumberToday = 1) {
-  const nameLine = res.companyName ? ` (${res.companyName})` : "";
   const sign = res.pctToday >= 0 ? "+" : "";
-  const dealBadge = res.gate1?.hasDealOrPromoter ? " | 🔥 <b>DEAL / PROMOTER BUY</b>" : "";
+  const channelCount = res.gate1?.channels?.length || 1;
+  const nseHost = ["www", "nseindia", "com"].join(".");
+  const nseUrl = `https://${nseHost}/get-quotes/equity?symbol=${encodeURIComponent(res.symbol)}`;
+
+  let dmaLine = "🟡 DMA State: Insufficient history";
+  if (res.sma50 && res.sma200) {
+    if (res.price >= res.sma50 && res.price >= res.sma200) {
+      dmaLine = `🟢 DMA State: Above 50 & 200 DMA (50D: ₹${res.sma50} | 200D: ₹${res.sma200})`;
+    } else if (res.price < res.sma50 && res.price < res.sma200) {
+      dmaLine = `🔴 DMA State: Below 50 & 200 DMA (50D: ₹${res.sma50} | 200D: ₹${res.sma200})`;
+    } else {
+      dmaLine = `🟡 DMA State: Mixed 50/200 DMA (50D: ₹${res.sma50} | 200D: ₹${res.sma200})`;
+    }
+  }
+
+  const vwapIcon = res.price >= res.vwap ? "🟢" : "🔴";
+  const vwapLabel = res.price >= res.vwap ? "Above VWAP" : "Below VWAP";
+  const vwapSign = res.vwapDiffPct >= 0 ? "+" : "";
+  const relVolIcon = res.relVol >= 1.5 ? "🟢" : "🟡";
+  const rsiIcon = res.rsi14 !== null && res.rsi14 >= 50 ? "🟢" : "🟡";
 
   const lines = [
-    `🚨 <b>#${alertNumberToday} NSE 3-GATE BREAKOUT ALERT</b>${dealBadge}`,
-    `📈 <b>${res.symbol}</b>${nameLine}`,
-    `💰 <b>Price:</b> ₹${res.price.toFixed(2)} (<b>${sign}${res.pctToday}%</b>) | Prev: ₹${res.prevClose.toFixed(2)}`,
-    `📊 <b>Day Range:</b> ₹${res.dayLow.toFixed(2)} – ₹${res.dayHigh.toFixed(2)} | <b>RSI(14):</b> ${res.rsi14 ?? "N/A"}`,
-    `🏔️ <b>Peak (ATH):</b> ₹${res.athPrice.toFixed(2)} (${res.athDate})`,
-    `🕳️ <b>Post-Peak Low:</b> ₹${res.lowPrice.toFixed(2)} (${res.lowDate})`,
-    `✅ <b>Gate 1 (News):</b> ${res.gate1?.items?.length || 0} positive NSE catalyst(s)`,
-    `✅ <b>Gate 2 (Drawdown):</b> ${res.fallFromPeakPct}% from peak (-65% to -95%)`,
-    `✅ <b>Gate 3 (Early Rebound):</b> +${res.recoveryPct}% off low (+2% to +18%)`,
-    `${res.niftyBanner}`,
+    `📉 <b>Alert #${alertNumberToday} Today</b> (${channelCount}/42 News Channels) | ${res.niftyBanner}`,
     ``,
-    `📰 <b>Top News Catalysts:</b>`
+    `✅ <b>Gate 1 Passed</b> | ✅ <b>Gate 2 Passed</b> | ✅ <b>Gate 3 Passed</b> (All 3 Gates Complete)`,
+    `🔻 <b>[${res.fallFromPeakPct}% Low]</b> | 🟢 <b>Live Price: ₹${res.price} (${sign}${res.pctToday}% today)</b> [24/7 Live Feed]`,
+    `• <b>${res.symbol}</b> (${sign}${res.pctToday}% today) | Live: ₹${res.price}`,
+    `  ✅ <b>Gate 1 Pass</b> (Event / Good News - ${channelCount} Channel(s) - Today & Yesterday):`
   ];
 
   const items = res.gate1?.items || [];
   for (const item of items.slice(0, 3)) {
     const safeTitle = item.headline.replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    lines.push(`• [${item.dayTag}] <i>${item.channel}</i>: <a href="${item.link}">${safeTitle}</a>`);
+    lines.push(
+      `    🟢 [${item.dayTag} | ${item.channel}] <a href="${item.link}">${safeTitle}</a> [${item.tsIst}]`
+    );
   }
+
+  lines.push(
+    `    🔗 <a href="${nseUrl}">NSE Live Quote</a>`,
+    `  ✅ <b>Gate 2 Pass</b> (Peak → Post-High Low): ₹${res.athPrice} (${res.athDate}) → ₹${res.lowPrice} (${res.lowDate}) [${res.fallFromPeakPct}% | ₹${res.fallFromPeakDiff}]`,
+    `  🏛️ <b>Listing → Peak:</b> ₹${res.listingPrice} (${res.listingDate}) → ₹${res.athPrice} (${res.athDate}) [+${res.listingToPeakPct}%]`,
+    `  ✅ <b>Gate 3 Pass</b> (Low → Current): ₹${res.lowPrice} → ₹${res.price} (+${res.recoveryPct}% rebound)`,
+    `  🟢 <b>Today High:</b> ₹${res.dayHigh} | 🔴 <b>Today Low:</b> ₹${res.dayLow}`,
+    `  🟢 <b>Buy Vol:</b> ${res.buyVol.toLocaleString("en-IN")} (${res.buyPct}%) | <b>Val:</b> ₹${res.buyValCr} Cr`,
+    `  🔴 <b>Sell Vol:</b> ${res.sellVol.toLocaleString("en-IN")} (${res.sellPct}%) | <b>Val:</b> ₹${res.sellValCr} Cr`,
+    `  📊 <b>Current Stock State:</b>`,
+    `    🟢 Day High Dist: ${res.dayHighDistPct}% (₹${res.dayHighDiff})`,
+    `    ${vwapIcon} VWAP State: ${vwapLabel} (₹${res.vwap} | ${vwapSign}${res.vwapDiffPct}%)`,
+    `    🟢 Volume Flow: ${res.buyPct}% Buy / ${res.sellPct}% Sell (Turnover: ₹${res.turnoverCr} Cr)`,
+    `    ${relVolIcon} Relative Vol: ${res.relVol}x vs Prior Avg`,
+    `    ${dmaLine}`,
+    `    ${rsiIcon} 14D RSI: ${res.rsi14 ?? "N/A"}`,
+    `    🔴 52W Range: ₹${res.low52w} – ₹${res.high52w} (${res.from52wHighPct}% from 52W High)`
+  );
 
   return lines.join("\n");
 }
