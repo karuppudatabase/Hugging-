@@ -35,15 +35,6 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 4500) {
     throw e;
   }
 }
-
-
-
-   
-
-  
-    
-
-
         
 
 export async function getNseEntries() {
@@ -139,7 +130,13 @@ export async function fetchYahooBulk(syms) {
   if (!syms || !syms.length) return { quotes: [], errors: [], subrequestsUsed: 0 };
 
   const yHost = ["query1", "finance", "yahoo", "com"].join(".");
-  const targetSyms = syms.slice(0, 24);
+    // Rotates through all 2,459 NSE stocks every minute instead of always checking index 0..24
+  const minuteBucket = Math.floor(Date.now() / 60000);
+  const chunkSize = 24;
+  const totalChunks = Math.max(1, Math.ceil(syms.length / chunkSize));
+  const startIdx = (minuteBucket % totalChunks) * chunkSize;
+  const targetSyms = syms.slice(startIdx, startIdx + chunkSize);
+  
   const quotes = [];
   const errors = [];
   let subrequestsUsed = 0;
@@ -306,6 +303,7 @@ export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, compan
 
 export async function checkGate1GlobalNews(sym, companyName = "") {
   const gHost = ["news", "google", "com"].join(".");
+  const bHost = ["www", "bing", "com"].join(".");
   const shortCo = companyName ? companyName.split(" ").slice(0, 2).join(" ") : "";
   const entityQuery = shortCo && shortCo !== sym ? `("${sym}" OR "${shortCo}")` : `"${sym}"`;
 
@@ -319,24 +317,48 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
   const dealMatches = [];
   const debug = { feedStatuses: {}, rawItems: 0 };
 
-  const url = `https://${gHost}/rss/search?q=${encodeURIComponent(`${entityQuery} (NSE OR BSE OR stock OR shares OR "bulk deal" OR "block deal" OR promoter) when:2d`)}&hl=en-IN&gl=IN&ceid=IN:en`;
+  const gQuery = `${entityQuery} (NSE OR BSE OR stock OR shares OR "bulk deal" OR "block deal" OR promoter) when:2d`;
+  const gUrl = `https://${gHost}/rss/search?q=${encodeURIComponent(gQuery)}&hl=en-IN&gl=IN&ceid=IN:en`;
 
   let xml = "";
   try {
     const res = await fetchWithTimeout(
-      url,
+      gUrl,
       {
         headers: {
-          "User-Agent": "Mozilla/5.0 (compatible; RSSReader/1.0)",
-          "Accept": "application/rss+xml, application/xml, text/xml, */*"
+          "User-Agent": HEADERS["User-Agent"],
+          "Accept": "application/rss+xml, application/xml, text/xml, */*",
+          "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8"
         }
       },
-      4000
+      4500
     );
     debug.feedStatuses.google_news_in = res.status;
     if (res.ok) xml = await res.text();
   } catch (e) {
-    debug.feedStatuses.google_news_in = "ERR";
+    debug.feedStatuses.google_news_in = `ERR: ${e.message || e}`;
+  }
+
+  // Backup to Bing News RSS if Google News RSS failed or returned empty
+  if (!xml) {
+    try {
+      const bQuery = `${sym} NSE share news`;
+      const bUrl = `https://${bHost}/news/search?q=${encodeURIComponent(bQuery)}&format=rss&mkt=en-IN`;
+      const bRes = await fetchWithTimeout(
+        bUrl,
+        {
+          headers: {
+            "User-Agent": HEADERS["User-Agent"],
+            "Accept": "application/rss+xml, application/xml, text/xml, */*"
+          }
+        },
+        4500
+      );
+      debug.feedStatuses.bing_news_in = bRes.status;
+      if (bRes.ok) xml = await bRes.text();
+    } catch (e) {
+      debug.feedStatuses.bing_news_in = `ERR: ${e.message || e}`;
+    }
   }
 
   if (xml) {
@@ -357,7 +379,9 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
 
       let cleanLink = linkRaw.replace(/&amp;/g, "&");
       let headline = titleRaw;
-      let channel = decodeXmlEntities(extractXmlTag(block, "source") || "Indian Market News");
+      let channel = decodeXmlEntities(
+        extractXmlTag(block, "source") || extractXmlTag(block, "news:source") || "Indian Market News"
+      );
 
       if (titleRaw.includes(" - ")) {
         const idx = titleRaw.lastIndexOf(" - ");
@@ -400,6 +424,9 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
     debug
   };
 }
+
+
+  
 
 export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner = null, precomputedGate1 = null) {
   const gate1 = precomputedGate1 ? precomputedGate1 : await checkGate1GlobalNews(sym, companyName);
