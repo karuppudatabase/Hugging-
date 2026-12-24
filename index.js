@@ -298,7 +298,9 @@ export default {
             headlines: c.gate1.items
           }))
         },
-                { headers: CORS_HEADERS }
+
+
+        { headers: CORS_HEADERS }
       );
     }
 
@@ -367,4 +369,3 @@ export default {
     ctx.waitUntil(run24x7NewsFirstThenStockScan(env));
   }
 };
-
