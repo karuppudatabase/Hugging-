@@ -206,8 +206,7 @@ async function runMinuteBatchScan(env) {
     fetchSharedNiftyBanner()
   ]);
   const { quotes, errors, subrequestsUsed: bulkSubreqs } = bulkRes;
-  // Count actual spark chunks (6) + worst-case Nifty banner host rotation (2)
-  subrequestsActual += (bulkSubreqs || 6) + 2;
+  subrequestsActual += (bulkSubreqs || 6) + 1;
 
   const quoteMap = new Map(quotes.map(q => [q.symbol, q]));
 
@@ -222,8 +221,10 @@ async function runMinuteBatchScan(env) {
     const q = quoteMap.get(item.symbol);
     if (!q) continue;
 
+    // Step 1: +1% to +10% percentage range check
     if (q.pct < MIN_TODAY_GAIN_PCT || q.pct > MAX_TODAY_GAIN_PCT) continue;
 
+    // Step 2: Skip if already hit today
     if (trackerState.set.has(item.symbol)) {
       alreadyHitSkipped.push({
         posInSlot: `${posInSlot}/${slotLen}`,
@@ -244,8 +245,8 @@ async function runMinuteBatchScan(env) {
     });
   }
 
-  // Worst-case cost if news passes: 1 news + 6 chart host attempts + 1 TG sendMessage = 8 subrequests
-  const MAX_TOTAL_SUBREQUESTS = 44;
+  // Safe cap of 40 subrequests (leaves 10 subrequests margin below Cloudflare's 50 limit)
+  const MAX_TOTAL_SUBREQUESTS = 40;
   const matchedQueue = [];
   const diagnostics = [];
   let checkedCount = 0;
@@ -256,14 +257,14 @@ async function runMinuteBatchScan(env) {
     const cand = orderedCandidates[c];
 
     const reservedForSendingAndSave = matchedQueue.length + 2;
-    if (subrequestsActual + 8 + reservedForSendingAndSave > MAX_TOTAL_SUBREQUESTS) {
+    if (subrequestsActual + 4 + reservedForSendingAndSave > MAX_TOTAL_SUBREQUESTS) {
       resumeGlobalIdx = cand.globalIdx;
       slotCompleted = false;
       break;
     }
 
     const result = await analyzeFull3Gate(cand.symbol, cand.name, sharedNiftyBanner);
-    subrequestsActual += result.subrequestsUsed || (result.skippedChartBecauseNoNews ? 1 : 7);
+    subrequestsActual += result.subrequestsUsed || (result.skippedChartBecauseNoNews ? 1 : 4);
     checkedCount++;
 
     const hasPositiveNews = Boolean(result.gate1?.passed);
@@ -316,7 +317,7 @@ async function runMinuteBatchScan(env) {
       telegramErrors.push("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID");
       break;
     }
-    if (subrequestsActual + 2 >= 48) {
+    if (subrequestsActual + 2 >= 47) {
       telegramErrors.push(`Deferred ${qItem.symbol} to protect subrequest limit`);
       trackerState.set.delete(qItem.symbol);
       if (slotCompleted || qItem.globalIndex - 1 < resumeGlobalIdx) {

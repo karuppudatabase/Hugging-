@@ -54,27 +54,23 @@ export async function getNseEntries() {
 }
 
 export async function fetchYahooChartSingle(sym, range = "10y", interval = "1d") {
-  const hosts = ["query2.finance.yahoo.com", "query1.finance.yahoo.com"];
   const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
-
-  for (const host of hosts) {
-    try {
-      const url = `https://${host}/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${interval}&range=${range}&includePrePost=true`;
-      const res = await fetch(url, {
-        headers: {
-          "User-Agent": HEADERS["User-Agent"],
-          "Accept": "application/json,*/*",
-          "Accept-Language": "en-US,en;q=0.9"
-        }
-      });
-      if (!res.ok) continue;
-      const json = await res.json();
-      const result = json?.chart?.result?.[0];
-      if (result && Array.isArray(result.timestamp) && result.timestamp.length > 0) {
-        return result;
+  try {
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${interval}&range=${range}&includePrePost=true`;
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent": HEADERS["User-Agent"],
+        "Accept": "application/json,*/*",
+        "Accept-Language": "en-US,en;q=0.9"
       }
-    } catch (e) {}
-  }
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    const result = json?.chart?.result?.[0];
+    if (result && Array.isArray(result.timestamp) && result.timestamp.length > 0) {
+      return result;
+    }
+  } catch (e) {}
   return null;
 }
 
@@ -84,7 +80,7 @@ export async function fetchYahooBulk(syms) {
   const errors = [];
   let subrequestsUsed = 0;
 
-  // Cookie-free /v8/finance/spark (50 symbols per call = max 6 subrequests for 300 stocks)
+  // Cookie-free /v8/finance/spark (50 symbols per call = max 6 subrequests for 300 stocks, zero HTTP 401)
   for (let i = 0; i < syms.length; i += 50) {
     const chunk = syms.slice(i, i + 50);
     const tickers = chunk.map(s => (s.startsWith("^") ? s : `${s}.NS`)).join(",");
@@ -361,12 +357,12 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
     fetchYahooChartSingle(sym, "10y", "1d"),
     fetchYahooChartSingle(sym, "2d", "1m")
   ]);
-  subrequestsUsed += 4;
+  subrequestsUsed += 2;
 
   let maxChart = chart10y;
   if (!maxChart) {
     maxChart = await fetchYahooChartSingle(sym, "2y", "1d");
-    subrequestsUsed += 2;
+    subrequestsUsed += 1;
   }
 
   if (!maxChart) {
