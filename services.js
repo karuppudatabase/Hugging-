@@ -1,6 +1,6 @@
 import {
-  NL, CR, HEADERS, MIN_FALL_PCT, MAX_FALL_PCT, MIN_RECOVERY_PCT,
-  MAX_RECOVERY_PCT, MIN_TODAY_GAIN_PCT, MAX_TODAY_GAIN_PCT,
+  NL, CR, HEADERS, MIN_LISTING_TO_PEAK_PCT, MIN_FALL_PCT, MAX_FALL_PCT,
+  MIN_RECOVERY_PCT, MAX_RECOVERY_PCT, MIN_TODAY_GAIN_PCT, MAX_TODAY_GAIN_PCT,
   DEAL_PROMOTER_KEYWORDS, GOOD_NEWS_KEYWORDS, BAD_NEWS_KEYWORDS,
   NON_INDIAN_EXCHANGE_KEYWORDS, INDIAN_CONTEXT_KEYWORDS, INDIAN_NEWS_DOMAINS,
   FALLBACK_ENTRIES
@@ -97,7 +97,7 @@ export async function getNseEntries() {
   return [...FALLBACK_ENTRIES].sort((a, b) => a.symbol.localeCompare(b.symbol));
 }
 
-export async function fetchYahooChartSingle(sym, range = "10y", interval = "1d") {
+export async function fetchYahooChartSingle(sym, range = "max", interval = "1d") {
   const ticker = sym.startsWith("^") ? sym : `${sym}.NS`;
   const yHost = ["query1", "finance", "yahoo", "com"].join(".");
   try {
@@ -244,6 +244,7 @@ export async function fetchBatchGainMap(symbols, maxChecks = 27) {
 
   return { gainMap, subrequestsUsed };
 }
+
 export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, companyName) {
   if (NON_INDIAN_EXCHANGE_KEYWORDS.some(badEx => upperHeadline.includes(badEx))) {
     return false;
@@ -523,6 +524,7 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
       if (!isStrictlyIndianNseNews(upper, channel.toUpperCase(), sym, companyName)) continue;
       if (BAD_NEWS_KEYWORDS.some(b => hasWordMatch(upper, b))) continue;
       if (!GOOD_NEWS_KEYWORDS.some(g => hasWordMatch(upper, g))) continue;
+
       const isDealOrPromoter = DEAL_PROMOTER_KEYWORDS.some(d => hasWordMatch(upper, d));
       if (isDealOrPromoter) dealMatches.push(headline);
 
@@ -574,15 +576,15 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
   }
 
   let subrequestsUsed = precomputedGate1 ? 0 : 1;
-  const [chart10y, intraChart] = await Promise.all([
-    fetchYahooChartSingle(sym, "10y", "1d"),
+  const [chartMax, intraChart] = await Promise.all([
+    fetchYahooChartSingle(sym, "max", "1d"),
     fetchYahooChartSingle(sym, "2d", "1m")
   ]);
   subrequestsUsed += 2;
 
-  let maxChart = chart10y;
+  let maxChart = chartMax;
   if (!maxChart) {
-    maxChart = await fetchYahooChartSingle(sym, "2y", "1d");
+    maxChart = await fetchYahooChartSingle(sym, "10y", "1d");
     subrequestsUsed += 1;
   }
 
@@ -602,6 +604,7 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
 
   const ts = maxChart.timestamp || [];
   const quote = maxChart.indicators?.quote?.[0] || {};
+  const opens = quote.open || [];
   const closes = quote.close || [];
   const highs = quote.high || [];
   const lows = quote.low || [];
@@ -613,6 +616,7 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
     if (typeof c === "number" && c > 0) {
       validBars.push({
         ts: ts[i],
+        open: typeof opens[i] === "number" && opens[i] > 0 ? opens[i] : c,
         close: c,
         high: typeof highs[i] === "number" && highs[i] > 0 ? highs[i] : c,
         low: typeof lows[i] === "number" && lows[i] > 0 ? lows[i] : c,
@@ -642,17 +646,22 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
   const prevClose = live.prevClose > 0 ? live.prevClose : prevBar.close;
   const pctToday = prevClose > 0 ? Number((((price - prevClose) / prevClose) * 100).toFixed(2)) : 0;
 
-  const listingPrice = Number(validBars[0].close.toFixed(2));
+  // 1. IPO / NSE Opening Listing Start Price
+  const listingPrice = Number((validBars[0].open > 0 ? validBars[0].open : validBars[0].close).toFixed(2));
   const listingDate = formatDateDmy(validBars[0].ts);
 
+  // 2. Highest Peak after IPO / Listing Start
   let athIdx = 0;
   for (let i = 1; i < validBars.length; i++) {
     if (validBars[i].high > validBars[athIdx].high) athIdx = i;
   }
   const athPrice = Number(validBars[athIdx].high.toFixed(2));
   const athDate = formatDateDmy(validBars[athIdx].ts);
-  const listingToPeakPct = listingPrice > 0 ? Number((((athPrice - listingPrice) / listingPrice) * 100).toFixed(1)) : 0;
+  const listingToPeakPct = listingPrice > 0
+    ? Number((((athPrice - listingPrice) / listingPrice) * 100).toFixed(1))
+    : 0;
 
+  // 3. Lowest Point AFTER reaching that Peak
   let lowIdx = athIdx;
   for (let i = athIdx; i < validBars.length; i++) {
     if (validBars[i].low < validBars[lowIdx].low) lowIdx = i;
@@ -661,12 +670,20 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
   const lowDate = formatDateDmy(validBars[lowIdx].ts);
 
   const fallFromPeakDiff = Number((lowPrice - athPrice).toFixed(2));
-  const fallFromPeakPct = athPrice > 0 ? Number((((lowPrice - athPrice) / athPrice) * 100).toFixed(1)) : 0;
+  const fallFromPeakPct = athPrice > 0
+    ? Number((((lowPrice - athPrice) / athPrice) * 100).toFixed(1))
+    : 0;
   const absFallPct = Math.abs(fallFromPeakPct);
-  const recoveryPct = lowPrice > 0 ? Number((((price - lowPrice) / lowPrice) * 100).toFixed(1)) : 0;
+  const recoveryPct = lowPrice > 0
+    ? Number((((price - lowPrice) / lowPrice) * 100).toFixed(1))
+    : 0;
+
+  // Gate 2 requires: IPO/Listing Start -> Higher Peak, then -60% to -95% Fall from Peak
+  const ipoRallyPass = listingToPeakPct > MIN_LISTING_TO_PEAK_PCT;
+  const fallRangePass = absFallPct >= MIN_FALL_PCT && absFallPct <= MAX_FALL_PCT;
+  const gate2Pass = ipoRallyPass && fallRangePass;
 
   const gainPass = pctToday >= MIN_TODAY_GAIN_PCT && pctToday <= MAX_TODAY_GAIN_PCT;
-  const gate2Pass = absFallPct >= MIN_FALL_PCT && absFallPct <= MAX_FALL_PCT;
   const gate3Pass = recoveryPct >= MIN_RECOVERY_PCT && recoveryPct <= MAX_RECOVERY_PCT;
   const all3Passed = Boolean(gate1.passed && gainPass && gate2Pass && gate3Pass);
 
@@ -674,8 +691,11 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
   if (!gainPass) {
     reject_reasons.push(`Gain Range Failed: Today gain is ${pctToday}% (needs +${MIN_TODAY_GAIN_PCT}% to +${MAX_TODAY_GAIN_PCT}%)`);
   }
-  if (!gate2Pass) {
-    reject_reasons.push(`Gate 2 Failed: Fall from Peak is ${fallFromPeakPct}% (needs -${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%)`);
+  if (!ipoRallyPass) {
+    reject_reasons.push(`Gate 2A Failed: No rally above IPO/Listing start (Listing ₹${listingPrice} -> Peak ₹${athPrice}, +${listingToPeakPct}%)`);
+  }
+  if (!fallRangePass) {
+    reject_reasons.push(`Gate 2B Failed: Fall from Peak is ${fallFromPeakPct}% (needs -${MIN_FALL_PCT}% to -${MAX_FALL_PCT}%)`);
   }
   if (!gate3Pass) {
     reject_reasons.push(`Gate 3 Failed: Rebound from Low is +${recoveryPct}% (needs +${MIN_RECOVERY_PCT}% to +${MAX_RECOVERY_PCT}%)`);
@@ -792,6 +812,8 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
     niftyBanner,
     gate1,
     gainPass,
+    ipoRallyPass,
+    fallRangePass,
     gate2Pass,
     gate3Pass,
     subrequestsUsed,
@@ -842,7 +864,7 @@ export function buildTelegramMessage(res, alertNumberToday = 1) {
   lines.push(
     `    🔗 <a href="${nseUrl}">NSE Live Quote</a>`,
     `  ✅ <b>Gate 2 Pass</b> (Peak → Post-High Low): ₹${res.athPrice} (${res.athDate}) → ₹${res.lowPrice} (${res.lowDate}) [${res.fallFromPeakPct}% | ₹${res.fallFromPeakDiff}]`,
-    `  🏛️ <b>Listing → Peak:</b> ₹${res.listingPrice} (${res.listingDate}) → ₹${res.athPrice} (${res.athDate}) [+${res.listingToPeakPct}%]`,
+    `  🏛️ <b>IPO / Listing → Peak:</b> ₹${res.listingPrice} (${res.listingDate}) → ₹${res.athPrice} (${res.athDate}) [+${res.listingToPeakPct}%]`,
     `  ✅ <b>Gate 3 Pass</b> (Low → Current): ₹${res.lowPrice} → ₹${res.price} (+${res.recoveryPct}% rebound)`,
     `  🟢 <b>Today High:</b> ₹${res.dayHigh} | 🔴 <b>Today Low:</b> ₹${res.dayLow}`,
     `  🟢 <b>Buy Vol:</b> ${res.buyVol.toLocaleString("en-IN")} (${res.buyPct}%) | <b>Val:</b> ₹${res.buyValCr} Cr`,
@@ -859,5 +881,3 @@ export function buildTelegramMessage(res, alertNumberToday = 1) {
 
   return lines.join("\n");
 }
-
-
