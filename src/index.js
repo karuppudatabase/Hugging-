@@ -173,7 +173,7 @@ async function runMinuteBatchScan(env) {
 
   // Step 2: Walk strictly 1 -> 300:
   //   a) First check +1% to +10% percentage range
-  //   b) Next check if stock ALREADY HIT today (skip if already hit so we save subrequests & never duplicate)
+  //   b) Next check if stock ALREADY HIT today (skip immediately if already hit)
   //   c) Queue remaining unhit stocks for Positive News check
   const orderedCandidates = [];
   const alreadyHitSkipped = [];
@@ -183,10 +183,8 @@ async function runMinuteBatchScan(env) {
     const q = quoteMap.get(item.symbol);
     if (!q) continue;
 
-    // Filter 1: +1% to +10% gain range
     if (q.pct < MIN_TODAY_GAIN_PCT || q.pct > MAX_TODAY_GAIN_PCT) continue;
 
-    // Filter 2: Already hit today? Skip immediately and continue scanning remaining 1 -> 300
     if (trackerState.set.has(item.symbol)) {
       alreadyHitSkipped.push({
         posInSlot: `${i + 1}/${batch.length}`,
@@ -205,7 +203,7 @@ async function runMinuteBatchScan(env) {
     });
   }
 
-  // Step 3: Filter 3 — Check Positive News ONLY (1 subrequest per stock via Google News India RSS)
+  // Step 3: Check Positive News ONLY (1 subrequest per stock via Google News India RSS)
   const matchedQueue = [];
   const diagnostics = [];
   let subrequestsUsedEstimate = 7;
@@ -218,8 +216,6 @@ async function runMinuteBatchScan(env) {
     subrequestsUsedEstimate += result.skippedChartBecauseNoNews ? 1 : 3;
     checkedCount++;
 
-    // Positive News Only Mode: if positive Indian NSE news is found (+1% to +10% gain & not yet hit today),
-    // queue it for Telegram (chart metrics & Gate 2/3 levels are still shown inside the message!)
     const hasPositiveNews = Boolean(result.gate1?.passed);
 
     if (hasPositiveNews) {
@@ -339,7 +335,7 @@ export default {
       return Response.json(result, { headers: CORS_HEADERS });
     }
 
-        if (url.pathname === "/api/scan-news") {
+    if (url.pathname === "/api/scan-news") {
       try {
         const summary = await runMinuteBatchScan(env);
         return Response.json({ status: "ok", ...summary }, { headers: CORS_HEADERS });
@@ -353,13 +349,12 @@ export default {
           { status: 500, headers: CORS_HEADERS }
         );
       }
-        }
-    
+    }
 
     return Response.json(
       {
         status: "ok",
-        mode: "Positive News Only Screener (1->300, +1% to +10%, Skip Already Hit)",
+        mode: "24/7 Positive News Screener (1->300, +1% to +10%, Skip Already Hit)",
         cron: "Every 1 minute (* * * * *)",
         endpoints: ["/api/test-telegram", "/api/analyze-3gate", "/api/scan-news"]
       },
