@@ -80,9 +80,10 @@ export async function fetchYahooBulk(syms) {
   const errors = [];
   let subrequestsUsed = 0;
 
-  // Cookie-free /v8/finance/spark (50 symbols per call = max 6 subrequests for 300 stocks, zero HTTP 401)
-  for (let i = 0; i < syms.length; i += 50) {
-    const chunk = syms.slice(i, i + 50);
+  // Yahoo /v8/finance/spark enforces a strict max of 20 symbols per request (50 returns HTTP 400!)
+  // 300 symbols / 20 = 15 subrequests total, cookie-free & 100% reliable
+  for (let i = 0; i < syms.length; i += 20) {
+    const chunk = syms.slice(i, i + 20);
     const tickers = chunk.map(s => (s.startsWith("^") ? s : `${s}.NS`)).join(",");
     const url = `https://query1.finance.yahoo.com/v8/finance/spark?symbols=${encodeURIComponent(tickers)}&range=2d&interval=1d`;
 
