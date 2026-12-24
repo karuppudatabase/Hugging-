@@ -1,8 +1,0 @@
-{
-  "name": "nse-live-screener",
-  "main": "src/index.js",
-  "compatibility_date": "2025-05-01",
-  "triggers": {
-    "crons": ["* * * * *"]
-  }
-}
