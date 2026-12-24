@@ -3,12 +3,12 @@ import {
   getNseEntries,
   fetchMarketNewsCandidatesFirst,
   fetchSharedNiftyBanner,
+  fetchBatchGainMap,
   analyzeFull3Gate,
   buildTelegramMessage
 } from "./services.js";
 
 const memoryAlertCache = new Map();
-const MAX_NEWS_STOCKS_PER_RUN = 10;
 const MAX_TOTAL_SUBREQUESTS = 44;
 
 function getTodayIstStr() {
@@ -74,7 +74,7 @@ async function getTrackerState(env) {
 
     if (pinnedText.startsWith(todayTag)) {
       const lines = pinnedText.split("\n");
-      const symTokens = new Array();
+      const symTokens = [];
 
       for (const line of lines.slice(1)) {
         const trimmed = line.trim();
@@ -155,33 +155,74 @@ async function run24x7NewsFirstThenStockScan(env) {
   const trackerState = await getTrackerState(env);
   subrequestsActual += trackerState.subrequestsUsed;
 
+  // 1. First check news & skip already-alerted stocks (select NEW only)
   const [newsScanRes, sharedNiftyBanner] = await Promise.all([
-    fetchMarketNewsCandidatesFirst(entries, false),
+    fetchMarketNewsCandidatesFirst(entries),
     fetchSharedNiftyBanner()
   ]);
   const { candidates: newsCandidates, debug: newsFeedDebug, subrequestsUsed: newsSubreqs } = newsScanRes;
-  subrequestsActual += (newsSubreqs || 6) + 2;
+  subrequestsActual += (newsSubreqs || 6) + 1;
 
-  const alreadyHitSkipped = new Array();
-  const unhitNewsCandidates = new Array();
+  const alreadyHitSkipped = [];
+  const newNewsOnlyCandidates = [];
 
   for (const cand of newsCandidates) {
     if (trackerState.set.has(cand.symbol)) {
       alreadyHitSkipped.push(cand.symbol);
       continue;
     }
-    unhitNewsCandidates.push(cand);
+    newNewsOnlyCandidates.push(cand);
   }
 
-  const targetBatch = unhitNewsCandidates.slice(0, MAX_NEWS_STOCKS_PER_RUN);
-  const all3GatesPassedStocks = new Array();
-  const diagnostics = new Array();
+  // 2. Select ONLY stocks with +2.5% to +5.0% increase
+  const { gainMap, subrequestsUsed: batchSubreqs } = await fetchBatchGainMap(
+    newNewsOnlyCandidates.map(c => c.symbol)
+  );
+  subrequestsActual += batchSubreqs;
 
-  for (const cand of targetBatch) {
-    if (subrequestsActual + 5 > MAX_TOTAL_SUBREQUESTS) break;
+  const selectedGainCandidates = [];
+  const diagnostics = [];
+
+  for (const cand of newNewsOnlyCandidates) {
+    const q = gainMap.get(cand.symbol);
+    if (q) {
+      const inRange = q.pctToday >= MIN_TODAY_GAIN_PCT && q.pctToday <= MAX_TODAY_GAIN_PCT;
+      if (!inRange) {
+        diagnostics.push({
+          symbol: cand.symbol,
+          isTopNews: cand.isTopNews,
+          pctToday: q.pctToday,
+          gate1Pass: true,
+          gate2Pass: "SKIPPED_GAIN_FILTER",
+          gate3Pass: "SKIPPED_GAIN_FILTER",
+          status: "REJECTED_GAIN_RANGE",
+          reasons: [
+            `Gain Range Failed: Today gain is ${q.pctToday}% (needs +${MIN_TODAY_GAIN_PCT}% to +${MAX_TODAY_GAIN_PCT}%)`
+          ]
+        });
+        continue;
+      }
+      cand.prePctToday = q.pctToday;
+      selectedGainCandidates.push(cand);
+    } else {
+      cand.prePctToday = -999;
+      selectedGainCandidates.push(cand);
+    }
+  }
+
+  // Sort High-to-Low gain before running Gate 2 & Gate 3
+  selectedGainCandidates.sort((a, b) => (b.prePctToday ?? -999) - (a.prePctToday ?? -999));
+
+  // 3. Continue Gate 2 & Gate 3 ONLY for selected +2.5% to +5.0% stocks
+  const all3GatesPassedStocks = [];
+  let deepCheckedCount = 0;
+
+  for (const cand of selectedGainCandidates) {
+    if (subrequestsActual + 4 > MAX_TOTAL_SUBREQUESTS) break;
+    deepCheckedCount++;
 
     const result = await analyzeFull3Gate(cand.symbol, cand.name, sharedNiftyBanner, cand.gate1);
-    subrequestsActual += result.subrequestsUsed || 3;
+    subrequestsActual += result.subrequestsUsed || 2;
 
     if (result.all3Passed) {
       all3GatesPassedStocks.push(result);
@@ -189,7 +230,6 @@ async function run24x7NewsFirstThenStockScan(env) {
       diagnostics.push({
         symbol: cand.symbol,
         isTopNews: cand.isTopNews,
-        newsSentiment: cand.gate1?.overallSentiment || "GOOD NEWS",
         pctToday: result.pctToday ?? "N/A",
         gate1Pass: Boolean(result.gate1?.passed),
         gate2Pass: Boolean(result.gate2Pass),
@@ -200,10 +240,11 @@ async function run24x7NewsFirstThenStockScan(env) {
     }
   }
 
+  // 4. Sort High-to-Low & Send Telegram Alerts
   all3GatesPassedStocks.sort((a, b) => b.pctToday - a.pctToday);
 
   let alertsSent = 0;
-  const telegramErrors = new Array();
+  const telegramErrors = [];
 
   for (const stock of all3GatesPassedStocks) {
     if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
@@ -231,7 +272,6 @@ async function run24x7NewsFirstThenStockScan(env) {
       alertsSent++;
       diagnostics.push({
         symbol: stock.symbol,
-        newsSentiment: stock.gate1?.overallSentiment || "GOOD NEWS",
         pctToday: stock.pctToday,
         alertNum: alertNumberToday,
         status: "ALL_3_GATES_PASSED_SENT",
@@ -256,13 +296,16 @@ async function run24x7NewsFirstThenStockScan(env) {
     mode: sessionInfo.session,
     runs24x7: true,
     strictAll3GatesOnly: true,
-    orderFlow: "1. Top News + Market News First (Good/Bad Tagged) -> 2. Match NSE Stocks -> 3. Verify ALL 3 GATES (+1% to +10% Gain + Gate 1 + Gate 2 + Gate 3) -> 4. Sort High-to-Low & Send Telegram",
+    orderFlow: "1. News First (Skip Already Alerted -> New Only) -> 2. Select +2.5% to +5.0% Gain Only -> 3. Continue Gate 2 & Gate 3 -> 4. Send Telegram",
     totalNseStocks: entries.length,
     newsFeedDebug,
     totalStocksWithNewsFound: newsCandidates.length,
     alreadyHitSkippedCount: alreadyHitSkipped.length,
     alreadyHitSkipped,
-    stockCheckedCount: targetBatch.length,
+    newNewsCandidatesCount: newNewsOnlyCandidates.length,
+    batchGainEvaluatedCount: gainMap.size,
+    gainFilterPassedCount: selectedGainCandidates.length,
+    deepChartCheckedCount: deepCheckedCount,
     all3GatesPassedCount: all3GatesPassedStocks.length,
     alertsSent,
     subrequestsUsed: subrequestsActual,
@@ -283,7 +326,7 @@ export default {
 
     if (url.pathname === "/api/top-news") {
       const entries = await getNseEntries();
-      const newsRes = await fetchMarketNewsCandidatesFirst(entries, true);
+      const newsRes = await fetchMarketNewsCandidatesFirst(entries);
       return Response.json(
         {
           status: "ok",
@@ -294,11 +337,7 @@ export default {
           matchedStocksCount: newsRes.candidates.length,
           stocksWithNews: newsRes.candidates.map(c => ({
             symbol: c.symbol,
-            
             name: c.name,
-            overallSentiment: c.gate1.overallSentiment,
-            goodNewsCount: c.gate1.goodCount,
-            badNewsCount: c.gate1.badCount,
             isTopNews: c.isTopNews,
             hasDealOrPromoter: c.gate1.hasDealOrPromoter,
             headlines: c.gate1.items
@@ -324,7 +363,6 @@ export default {
         return Response.json(
           {
             symbol: sym,
-            overallSentiment: result.gate1?.overallSentiment,
             all3Passed: result.all3Passed,
             telegram: tgRes
           },
@@ -332,7 +370,7 @@ export default {
         );
       }
 
-      const testMsg = `✅ <b>NSE 24/7 Top News (Good/Bad Tagged) + Strict All-3-Gates Screener Connected!</b>\nOnly stocks with Good News passing Gate 1 + Gate 2 + Gate 3 will trigger alerts.`;
+      const testMsg = `✅ <b>NSE 24/7 News-First (New Only) -> +2.5% to +5.0% Gain -> All-3-Gates Screener Connected!</b>`;
       const tgRes = await tgApi(env, "sendMessage", {
         chat_id: env.TELEGRAM_CHAT_ID,
         text: testMsg,
@@ -367,7 +405,7 @@ export default {
     return Response.json(
       {
         status: "ok",
-        mode: "24/7 Active Top-News-First (Good/Bad Tagged) -> Stock-Second Screener (Strict All 3 Gates Only)",
+        mode: "24/7 News-First (New Only) -> +2.5% to +5.0% Gain Filter -> Strict All-3-Gates Screener",
         runs24x7: true,
         strictAll3GatesOnly: true,
         cron: "Every 1 minute (* * * * *)",
