@@ -37,28 +37,28 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 4500) {
 }
 
 export async function getNseEntries() {
-  // Never call nseindia.com directly from Cloudflare Workers (Akamai drops/aborts cloud IPs).
-  // Use active GitHub NSE mirrors first, with 3.5s timeout + FALLBACK_ENTRIES guarantee.
+  // Verified live GitHub NSE EQUITY_L.csv mirrors (never touches nseindia.com directly)
   const mirrors = [
-    "https://raw.githubusercontent.com/pkjmesra/PKScreener/main/results/Data/EQUITY_L.csv",
-    "https://raw.githubusercontent.com/pkjmesra/PKNSETools/main/pkbrokers/kite/examples/EQUITY_L.csv",
-    "https://raw.githubusercontent.com/feroze/YFinance-stock-history/master/EQUITY_L.csv"
+    "https://raw.githubusercontent.com/navikaran2/Schedule_data/main/EQUITY_L.csv",
+    "https://raw.githubusercontent.com/navikaran2/Schedule_data/master/EQUITY_L.csv",
+    "https://raw.githubusercontent.com/feroze/YFinance-stock-history/master/EQUITY_L.csv",
+    "https://raw.githubusercontent.com/pkjmesra/PKScreener/main/results/Data/EQUITY_L.csv"
   ];
 
-  for (const csvUrl of mirrors) {
-    try {
-      const res = await fetchWithTimeout(
-        csvUrl,
-        {
-          headers: {
-            "User-Agent": HEADERS["User-Agent"],
-            "Accept": "text/csv,text/plain,*/*"
-          }
-        },
-        3500
-      );
-
-      if (res && res.ok) {
+  const results = await Promise.all(
+    mirrors.map(async csvUrl => {
+      try {
+        const res = await fetchWithTimeout(
+          csvUrl,
+          {
+            headers: {
+              "User-Agent": HEADERS["User-Agent"],
+              "Accept": "text/csv,text/plain,*/*"
+            }
+          },
+          4000
+        );
+        if (!res || !res.ok) return [];
         const text = await res.text();
         const lines = text.split(CR).join("").split(NL);
         const map = new Map();
@@ -71,11 +71,20 @@ export async function getNseEntries() {
             map.set(sym, { symbol: sym, name: cleanCompanyName(rawName) });
           }
         }
-        if (map.size > 50) {
-          return [...map.values()].sort((a, b) => a.symbol.localeCompare(b.symbol));
-        }
+        return map.size > 50 ? [...map.values()] : [];
+      } catch (e) {
+        return [];
       }
-    } catch (e) {}
+    })
+  );
+
+  let bestList = [];
+  for (const list of results) {
+    if (list.length > bestList.length) bestList = list;
+  }
+
+  if (bestList.length > 50) {
+    return bestList.sort((a, b) => a.symbol.localeCompare(b.symbol));
   }
 
   return [...FALLBACK_ENTRIES].sort((a, b) => a.symbol.localeCompare(b.symbol));
