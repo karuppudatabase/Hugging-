@@ -10,21 +10,16 @@ import {
 
 const memoryAlertCache = new Map();
 const MAX_TOTAL_SUBREQUESTS = 44;
-const NSE_HOLIDAYS = new Set(["2026-12-25"]);
 
 function getTodayIstStr() {
   return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
 }
 
 function getNseSessionInfo() {
-  const todayStr = getTodayIstStr();
   const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
   const day = istNow.getUTCDay();
   const mins = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
 
-  if (NSE_HOLIDAYS.has(todayStr)) {
-    return { isLive: false, session: "HOLIDAY_OFF_HOURS (24/7 Active)" };
-  }
   if (day === 0 || day === 6) {
     return { isLive: false, session: "WEEKEND_OFF_HOURS (24/7 Active)" };
   }
@@ -157,42 +152,16 @@ async function run24x7NewsFirstThenStockScan(env) {
   const entries = await getNseEntries();
   if (!entries.length) return { scanned: 0, alertsSent: 0 };
 
-  // 1. Check Fresh News FIRST (last 30 mins + skip already-seen articles)
-  const newsScanRes = await fetchMarketNewsCandidatesFirst(entries);
-  const { candidates: newsCandidates, debug: newsFeedDebug, subrequestsUsed: newsSubreqs } = newsScanRes;
-  subrequestsActual += (newsSubreqs || 6);
+  const trackerState = await getTrackerState(env);
+  subrequestsActual += trackerState.subrequestsUsed;
 
-  // GATE 0 EARLY EXIT: If 0 new articles arrived in the last 30 mins, stop here (saves ~24 subrequests!)
-  if (newsCandidates.length === 0) {
-    return {
-      dateIst: getTodayIstStr(),
-      istTime: new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) + " IST",
-      mode: sessionInfo.session,
-      runs24x7: true,
-      strictAll3GatesOnly: true,
-      earlyExit: "NO_NEW_NEWS_IN_LAST_30_MINS",
-      orderFlow: `1. Fresh News First (Last 30m, Skip Seen & Alerted -> New Only) -> 2. Select +${MIN_TODAY_GAIN_PCT}% to +${MAX_TODAY_GAIN_PCT}% Gain Only -> 3. Continue Gate 2 & Gate 3 -> 4. Send Telegram`,
-      totalNseStocks: entries.length,
-      newsFeedDebug,
-      totalStocksWithNewsFound: 0,
-      alreadyHitSkippedCount: 0,
-      alreadyHitSkipped: [],
-      newNewsCandidatesCount: 0,
-      batchGainEvaluatedCount: 0,
-      gainFilterPassedCount: 0,
-      deepChartCheckedCount: 0,
-      all3GatesPassedCount: 0,
-      alertsSent: 0,
-      subrequestsUsed: subrequestsActual,
-      diagnostics: []
-    };
-  }
-
-  const [trackerState, sharedNiftyBanner] = await Promise.all([
-    getTrackerState(env),
+  // 1. First check news (Good vs Bad) & skip already-alerted stocks (select NEW only)
+  const [newsScanRes, sharedNiftyBanner] = await Promise.all([
+    fetchMarketNewsCandidatesFirst(entries),
     fetchSharedNiftyBanner()
   ]);
-  subrequestsActual += trackerState.subrequestsUsed + 1;
+  const { candidates: newsCandidates, debug: newsFeedDebug, subrequestsUsed: newsSubreqs } = newsScanRes;
+  subrequestsActual += (newsSubreqs || 6) + 1;
 
   const alreadyHitSkipped = [];
   const newNewsOnlyCandidates = [];
@@ -205,12 +174,11 @@ async function run24x7NewsFirstThenStockScan(env) {
     newNewsOnlyCandidates.push(cand);
   }
 
-  // 2. Select ONLY stocks within +MIN_TODAY_GAIN_PCT% to +MAX_TODAY_GAIN_PCT% increase
+  // 2. Select ONLY stocks with +2.5% to +5.0% increase
   const remainingBudgetForQuotes = Math.max(0, MAX_TOTAL_SUBREQUESTS - subrequestsActual - 10);
   const { gainMap, subrequestsUsed: batchSubreqs } = await fetchBatchGainMap(
     newNewsOnlyCandidates.map(c => c.symbol),
-    remainingBudgetForQuotes,
-    !sessionInfo.isLive
+    remainingBudgetForQuotes
   );
   subrequestsActual += batchSubreqs;
 
@@ -252,9 +220,10 @@ async function run24x7NewsFirstThenStockScan(env) {
     }
   }
 
+  // Sort High-to-Low gain before running Gate 2 & Gate 3
   selectedGainCandidates.sort((a, b) => (b.prePctToday ?? -999) - (a.prePctToday ?? -999));
 
-  // 3. Continue Gate 2 & Gate 3 ONLY for selected gain stocks
+  // 3. Continue Gate 2 & Gate 3 ONLY for selected +2.5% to +5.0% stocks
   const all3GatesPassedStocks = [];
   let deepCheckedCount = 0;
 
@@ -292,7 +261,7 @@ async function run24x7NewsFirstThenStockScan(env) {
       telegramErrors.push("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID");
       break;
     }
-        if (subrequestsActual + 3 >= 49) {
+    if (subrequestsActual + 3 >= 49) {
       telegramErrors.push(`Deferred ${stock.symbol} to protect Cloudflare subrequest limit`);
       break;
     }
@@ -337,7 +306,7 @@ async function run24x7NewsFirstThenStockScan(env) {
     mode: sessionInfo.session,
     runs24x7: true,
     strictAll3GatesOnly: true,
-    orderFlow: `1. Fresh News First (Last 30m, Skip Seen & Alerted -> New Only) -> 2. Select +${MIN_TODAY_GAIN_PCT}% to +${MAX_TODAY_GAIN_PCT}% Gain Only -> 3. Continue Gate 2 & Gate 3 -> 4. Send Telegram`,
+    orderFlow: "1. News First (Good/Bad Tagged, Skip Already Alerted -> New Only) -> 2. Select +2.5% to +5.0% Gain Only -> 3. Continue Gate 2 & Gate 3 -> 4. Send Telegram",
     totalNseStocks: entries.length,
     newsFeedDebug,
     totalStocksWithNewsFound: newsCandidates.length,
@@ -411,7 +380,7 @@ export default {
         );
       }
 
-      const testMsg = `✅ <b>NSE 24/7 Fresh News-First -> +${MIN_TODAY_GAIN_PCT}% to +${MAX_TODAY_GAIN_PCT}% Gain -> All-3-Gates Screener Connected!</b>`;
+      const testMsg = `✅ <b>NSE 24/7 News-First (New Only) -> +2.5% to +5.0% Gain -> All-3-Gates Screener Connected!</b>`;
       const tgRes = await tgApi(env, "sendMessage", {
         chat_id: env.TELEGRAM_CHAT_ID,
         text: testMsg,
@@ -446,7 +415,7 @@ export default {
     return Response.json(
       {
         status: "ok",
-        mode: `24/7 Fresh News-First -> +${MIN_TODAY_GAIN_PCT}% to +${MAX_TODAY_GAIN_PCT}% Gain Filter -> Strict All-3-Gates Screener`,
+        mode: "24/7 News-First (New Only) -> +2.5% to +5.0% Gain Filter -> Strict All-3-Gates Screener",
         runs24x7: true,
         strictAll3GatesOnly: true,
         cron: "Every 1 minute (* * * * *)",
@@ -460,4 +429,3 @@ export default {
     ctx.waitUntil(run24x7NewsFirstThenStockScan(env));
   }
 };
-

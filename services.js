@@ -10,8 +10,6 @@ import {
   escapeRegExpSafe, hasWordMatch, cleanCompanyName, extractXmlTag
 } from "./utils.js";
 
-const memorySeenArticles = new Set();
-
 function decodeXmlEntities(str) {
   return String(str || "")
     .replace(/&amp;/g, "&")
@@ -200,41 +198,19 @@ export async function fetchSharedNiftyBanner() {
   return "🟡 Nifty 50: Neutral";
 }
 
-export async function fetchBatchGainMap(symbols, maxChecks = 27, isOffHours = false) {
+export async function fetchBatchGainMap(symbols, maxChecks = 27) {
   const gainMap = new Map();
   if (!Array.isArray(symbols) || symbols.length === 0 || maxChecks <= 0) {
     return { gainMap, subrequestsUsed: 0 };
   }
 
   let subrequestsUsed = 0;
-  const cache = caches.default;
-  const todayStr = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
-  const uncachedSymbols = [];
-
-  // Reuse cached closing quotes during after-hours/holidays (0 subrequests)
-  if (isOffHours) {
-    for (const sym of symbols) {
-      new Request(`https://example.com{todayStr}/${encodeURIComponent(sym)}`);
-      const cached = await cache.match(qKey);
-      if (cached) {
-        gainMap.set(sym, await cached.json());
-      } else {
-        uncachedSymbols.push(sym);
-      }
-    }
-  } else {
-    uncachedSymbols.push(...symbols);
-  }
-
-  if (uncachedSymbols.length === 0) {
-    return { gainMap, subrequestsUsed: 0 };
-  }
-
   const yHost = ["query1", "finance", "yahoo", "com"].join(".");
-  const total = uncachedSymbols.length;
+
+  const total = symbols.length;
   const count = Math.min(maxChecks, total);
   const start = total > count ? (new Date().getMinutes() * count) % total : 0;
-  const rotated = [...uncachedSymbols.slice(start), ...uncachedSymbols.slice(0, start)];
+  const rotated = [...symbols.slice(start), ...symbols.slice(0, start)];
   const targets = rotated.slice(0, count);
 
   await Promise.all(
@@ -260,18 +236,7 @@ export async function fetchBatchGainMap(symbols, maxChecks = 27, isOffHours = fa
         const prevClose = Number(meta?.chartPreviousClose || meta?.previousClose || 0);
         if (price > 0 && prevClose > 0) {
           const pctToday = Number((((price - prevClose) / prevClose) * 100).toFixed(2));
-          const quoteObj = { price, prevClose, pctToday };
-          gainMap.set(sym, quoteObj);
-
-          if (isOffHours) {
-            const qKey = new Request(`https://nse-quote-cache.internal{todayStr}/${encodeURIComponent(sym)}`);
-            await cache.put(
-              qKey,
-              new Response(JSON.stringify(quoteObj), {
-                headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=43200" }
-              })
-            );
-          }
+          gainMap.set(sym, { price, prevClose, pctToday });
         }
       } catch (e) {}
     })
@@ -311,21 +276,9 @@ export function isStrictlyIndianNseNews(upperHeadline, upperChannel, sym, compan
 }
 
 export async function fetchMarketNewsCandidatesFirst(entries) {
-  // ONLY fetch latest news from the last 30 minutes (instead of 48 hours)
-  const cutoffMs = Date.now() - 30 * 60 * 1000;
+  const cutoffMs = Date.now() - 48 * 3600 * 1000;
   const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
   const todayStr = nowIst.toISOString().slice(0, 10);
-
-  // Load already-seen articles for today from Cache API + Memory so old news never repeats
-  const cache = caches.default;
-  const seenCacheKey = new Request(`https://example.com{todayStr}`);
-  const cachedSeenRes = await cache.match(seenCacheKey);
-  if (cachedSeenRes) {
-    const arr = await cachedSeenRes.json();
-    if (Array.isArray(arr)) {
-      for (const item of arr) memorySeenArticles.add(item);
-    }
-  }
 
   const etHost = ["economictimes", "indiatimes", "com"].join(".");
   const mintHost = ["www", "livemint", "com"].join(".");
@@ -351,17 +304,17 @@ export async function fetchMarketNewsCandidatesFirst(entries) {
     {
       name: "Bing NSE Corporate Catalysts",
       isTopNews: false,
-      url: `https://${bingHost}/news/search?q=${encodeURIComponent("NSE BSE stock shares order profit dividend approval")}&format=rss&mkt=en-IN&sortby=date&qft=interval%3d%224%22`
+      url: `https://${bingHost}/news/search?q=${encodeURIComponent("NSE BSE stock shares order profit dividend approval")}&format=rss&mkt=en-IN`
     },
     {
       name: "Bing Bulk & Promoter Deals",
       isTopNews: false,
-      url: `https://${bingHost}/news/search?q=${encodeURIComponent("NSE BSE bulk deal block deal promoter buying stake hike")}&format=rss&mkt=en-IN&sortby=date&qft=interval%3d%224%22`
+      url: `https://${bingHost}/news/search?q=${encodeURIComponent("NSE BSE bulk deal block deal promoter buying stake hike")}&format=rss&mkt=en-IN`
     },
     {
       name: "Bing Market Movers & Rallies",
       isTopNews: false,
-      url: `https://${bingHost}/news/search?q=${encodeURIComponent("NSE India share price rally surge bonus buyback results")}&format=rss&mkt=en-IN&sortby=date&qft=interval%3d%224%22`
+      url: `https://${bingHost}/news/search?q=${encodeURIComponent("NSE India share price rally surge bonus buyback results")}&format=rss&mkt=en-IN`
     }
   ];
 
@@ -369,24 +322,18 @@ export async function fetchMarketNewsCandidatesFirst(entries) {
   let subrequestsUsed = 0;
   const rawArticles = [];
   const seenHeadlines = new Set();
-  const cbToken = Math.floor(Date.now() / 60000);
 
   await Promise.all(
     feedSources.map(async src => {
       try {
         subrequestsUsed++;
-        const sep = src.url.includes("?") ? "&" : "?";
-        const bustedUrl = `${src.url}${sep}_cb=${cbToken}`;
         const res = await fetchWithTimeout(
-          bustedUrl,
+          src.url,
           {
             headers: {
               "User-Agent": HEADERS["User-Agent"],
-              "Accept": "application/rss+xml, application/xml, text/xml, */*",
-              "Cache-Control": "no-cache, no-store, must-revalidate",
-              "Pragma": "no-cache"
-            },
-            cf: { cacheTtl: 0, cacheEverything: false }
+              "Accept": "application/rss+xml, application/xml, text/xml, */*"
+            }
           },
           4500
         );
@@ -422,10 +369,8 @@ export async function fetchMarketNewsCandidatesFirst(entries) {
           }
 
           const upper = headline.toUpperCase();
-          const articleKey = `${upper}_${linkRaw.trim().toLowerCase()}`;
-          if (seenHeadlines.has(upper) || memorySeenArticles.has(articleKey)) continue;
+          if (seenHeadlines.has(upper)) continue;
           seenHeadlines.add(upper);
-          memorySeenArticles.add(articleKey);
 
           if (NON_INDIAN_EXCHANGE_KEYWORDS.some(badEx => upper.includes(badEx))) continue;
           if (BAD_NEWS_KEYWORDS.some(b => hasWordMatch(upper, b))) {
@@ -450,14 +395,6 @@ export async function fetchMarketNewsCandidatesFirst(entries) {
       } catch (e) {
         debug.feedStatuses[src.name] = "ERR";
       }
-    })
-  );
-
-  // Persist seen articles so they are never re-evaluated on subsequent runs
-  await cache.put(
-    seenCacheKey,
-    new Response(JSON.stringify([...memorySeenArticles].slice(-2000)), {
-      headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=86400" }
     })
   );
 
@@ -521,7 +458,7 @@ export async function fetchMarketNewsCandidatesFirst(entries) {
 
 export async function checkGate1GlobalNews(sym, companyName = "") {
   const bHost = ["www", "bing", "com"].join(".");
-  const cutoffMs = Date.now() - 30 * 60 * 1000;
+  const cutoffMs = Date.now() - 48 * 3600 * 1000;
   const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
   const todayStr = nowIst.toISOString().slice(0, 10);
 
@@ -532,7 +469,7 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
   const debug = { feedStatuses: {}, rawItems: 0 };
 
   const bQuery = `${sym} NSE share news`;
-  const bUrl = `https://${bHost}/news/search?q=${encodeURIComponent(bQuery)}&format=rss&mkt=en-IN&sortby=date&qft=interval%3d%224%22`;
+  const bUrl = `https://${bHost}/news/search?q=${encodeURIComponent(bQuery)}&format=rss&mkt=en-IN`;
 
   let xml = "";
   try {
@@ -541,10 +478,8 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
       {
         headers: {
           "User-Agent": HEADERS["User-Agent"],
-          "Accept": "application/rss+xml, application/xml, text/xml, */*",
-          "Cache-Control": "no-cache"
-        },
-        cf: { cacheTtl: 0, cacheEverything: false }
+          "Accept": "application/rss+xml, application/xml, text/xml, */*"
+        }
       },
       4500
     );
@@ -567,7 +502,7 @@ export async function checkGate1GlobalNews(sym, companyName = "") {
       const block = endIdx !== -1 ? itemStr.slice(0, endIdx) : itemStr;
       const titleRaw = decodeXmlEntities(extractXmlTag(block, "title"));
       const linkRaw = extractXmlTag(block, "link");
-            const pubRaw = extractXmlTag(block, "pubDate");
+      const pubRaw = extractXmlTag(block, "pubDate");
       if (!titleRaw || !pubRaw) continue;
 
       const pubDate = new Date(pubRaw);
@@ -636,7 +571,7 @@ export async function analyzeFull3Gate(sym, companyName = "", sharedNiftyBanner 
       gate3Pass: false,
       skippedChartBecauseNoNews: true,
       subrequestsUsed: precomputedGate1 ? 0 : 1,
-      reject_reasons: ["Gate 1 Failed: No Indian NSE positive news found in last 30 mins"]
+      reject_reasons: ["Gate 1 Failed: No Indian NSE positive news found today/yesterday"]
     };
   }
 
