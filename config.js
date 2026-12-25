@@ -20,12 +20,12 @@ export const MIN_FALL_PCT = 60.0;
 export const MAX_FALL_PCT = 95.0;
 
 // Gate 3: Early Rebound from Post-High Low (+2% to +18%)
-export const MIN_RECOVERY_PCT = 2.0;
-export const MAX_RECOVERY_PCT = 18.0;
+export const MIN_RECOVERY_PCT = 1.0;
+export const MAX_RECOVERY_PCT = 19.0;
 
 // Requirement 2: Today's Gain Range (+2.5% to +5.0% inclusive)
-export const MIN_TODAY_GAIN_PCT = 1.5;
-export const MAX_TODAY_GAIN_PCT = 8.5;
+export const MIN_TODAY_GAIN_PCT = 1;
+export const MAX_TODAY_GAIN_PCT = 7;
 
 export const DEAL_PROMOTER_KEYWORDS = [
   "BULK DEAL", "BLOCK DEAL", "PROMOTER BUYS", "PROMOTER BUYING",
