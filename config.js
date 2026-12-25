@@ -24,8 +24,8 @@ export const MIN_RECOVERY_PCT = 2.0;
 export const MAX_RECOVERY_PCT = 18.0;
 
 // Requirement 2: Today's Gain Range (+2.5% to +5.0% inclusive)
-export const MIN_TODAY_GAIN_PCT = 2.5;
-export const MAX_TODAY_GAIN_PCT = 5.0;
+export const MIN_TODAY_GAIN_PCT = 1.5;
+export const MAX_TODAY_GAIN_PCT = 8.5;
 
 export const DEAL_PROMOTER_KEYWORDS = [
   "BULK DEAL", "BLOCK DEAL", "PROMOTER BUYS", "PROMOTER BUYING",
