@@ -214,7 +214,7 @@ export async function fetchBatchGainMap(symbols, maxChecks = 27, isOffHours = fa
   // Reuse cached closing quotes during after-hours/holidays (0 subrequests)
   if (isOffHours) {
     for (const sym of symbols) {
-      const qKey = new Request(`https://nse-quote-cache.internal{todayStr}/${encodeURIComponent(sym)}`);
+      new Request(`https://example.com{todayStr}/${encodeURIComponent(sym)}`);
       const cached = await cache.match(qKey);
       if (cached) {
         gainMap.set(sym, await cached.json());
@@ -318,7 +318,7 @@ export async function fetchMarketNewsCandidatesFirst(entries) {
 
   // Load already-seen articles for today from Cache API + Memory so old news never repeats
   const cache = caches.default;
-  const seenCacheKey = new Request(`https://nse-seen-articles.internal{todayStr}`);
+  const seenCacheKey = new Request(`https://example.com{todayStr}`);
   const cachedSeenRes = await cache.match(seenCacheKey);
   if (cachedSeenRes) {
     const arr = await cachedSeenRes.json();
